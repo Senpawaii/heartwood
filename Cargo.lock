@@ -59,6 +59,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "heartwood-git"
+version = "0.0.0"
+dependencies = [
+ "heartwood-proc",
+ "thiserror",
+]
+
+[[package]]
 name = "heartwood-proc"
 version = "0.0.0"
 dependencies = [

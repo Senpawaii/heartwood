@@ -83,6 +83,32 @@ impl ClaudeCodeAdapter {
         self
     }
 
+    /// Lets the agent run these commands (and only these, plus read-only ones the CLI always
+    /// allows) so it can run the seed's own checks and fix what they report. Rule form
+    /// `Bash(<program> <args>:*)` was confirmed against the real CLI: it allows the command and
+    /// anything that continues it. A command with a space, parenthesis or colon in an argument
+    /// cannot be written as a rule and is left out, so the agent is denied rather than
+    /// over-permitted.
+    #[must_use]
+    pub fn allowing_commands<'a>(
+        mut self,
+        commands: impl IntoIterator<Item = &'a [String]>,
+    ) -> Self {
+        for argv in commands {
+            let expressible = !argv.is_empty()
+                && argv
+                    .iter()
+                    .all(|a| !a.is_empty() && !a.contains([' ', '(', ')', ':', '*', ',']));
+            if expressible {
+                let rule = format!("Bash({}:*)", argv.join(" "));
+                if !self.allowed_tools.contains(&rule) {
+                    self.allowed_tools.push(rule);
+                }
+            }
+        }
+        self
+    }
+
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -407,6 +433,23 @@ mod tests {
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path.display().to_string()
+        }
+
+        #[test]
+        fn commands_become_bash_rules_and_inexpressible_ones_are_left_out() {
+            let pnpm_lint: Vec<String> = vec!["pnpm".into(), "lint".into()];
+            let spaced: Vec<String> = vec!["sh".into(), "-c".into(), "a b".into()];
+            let adapter = ClaudeCodeAdapter::default().allowing_commands([
+                pnpm_lint.as_slice(),
+                pnpm_lint.as_slice(),
+                spaced.as_slice(),
+            ]);
+            let tools = adapter.args(&request());
+            let index = tools.iter().position(|a| a == "--allowedTools").unwrap();
+            assert_eq!(
+                tools[index + 1],
+                "Read,Edit,Write,Glob,Grep,Bash(pnpm lint:*)"
+            );
         }
 
         #[test]
