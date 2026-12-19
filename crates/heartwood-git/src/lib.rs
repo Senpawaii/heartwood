@@ -202,6 +202,10 @@ impl SharedClone {
     /// Creates `root/work/<branch>` on a new `branch` starting at `origin/<base_ref>`.
     /// Refuses to reuse an existing branch or directory: a leftover from an earlier run is
     /// something a person should look at, not something to overwrite silently.
+    #[allow(
+        clippy::case_sensitive_file_extension_comparisons,
+        reason = "git ref names are case sensitive"
+    )]
     pub fn create_worktree(
         &self,
         root: &Path,
