@@ -7,6 +7,8 @@
       "!**/node_modules",
       "!**/.archify",
       "!docs/architecture.html",
+      "!**/.claude/skills/archify",
+      "!skills-lock.json",
       "!pnpm-lock.yaml"
     ]
   },

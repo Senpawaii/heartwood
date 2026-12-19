@@ -55,9 +55,13 @@ jobs:
             echo "could not list files; running the full check"
             echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
+          # The API lists at most 3000 files. If the list is shorter than the PR, run the full check.
+          if [ "$(gh api "repos/$REPO/pulls/$PR" --jq .changed_files 2>/dev/null || echo 99999)" -gt 2900 ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           # Docs-only: every changed file is a Markdown or PNG file under docs/, or a Markdown file at the repo root.
-          # JSON and HTML are not skipped: lint covers them.
-          if [ -n "$files" ] && ! echo "$files" | grep -qvE '^docs/[^ ]+\.(md|png)$|^[A-Za-z0-9_-]+\.md$'; then
+          # JSON is not skipped (lint covers it); the generated architecture.html is, because lint ignores it.
+          if [ -n "$files" ] && ! echo "$files" | grep -qvE '^docs/[^ ]+\.(md|png)$|^docs/architecture\.html$|^[A-Za-z0-9_-]+\.md$'; then
             echo "code=false" >> "$GITHUB_OUTPUT"
           else
             echo "code=true" >> "$GITHUB_OUTPUT"
