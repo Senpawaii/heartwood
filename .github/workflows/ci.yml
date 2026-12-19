@@ -44,16 +44,20 @@ jobs:
         id: scope
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.number }}
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "$EVENT" != "pull_request" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          if ! files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files" --jq '.[] | .filename, (.previous_filename // empty)'); then
+          if ! files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)'); then
             echo "could not list files; running the full check"
             echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          # Docs-only: every changed file is a Markdown, image, HTML or JSON file under docs/, or a Markdown file at the repo root.
-          if [ -n "$files" ] && ! echo "$files" | grep -qvE '^docs/[^ ]+\.(md|png|html|json)$|^[A-Za-z0-9_-]+\.md$'; then
+          # Docs-only: every changed file is a Markdown or PNG file under docs/, or a Markdown file at the repo root.
+          # JSON and HTML are not skipped: lint covers them.
+          if [ -n "$files" ] && ! echo "$files" | grep -qvE '^docs/[^ ]+\.(md|png)$|^[A-Za-z0-9_-]+\.md$'; then
             echo "code=false" >> "$GITHUB_OUTPUT"
           else
             echo "code=true" >> "$GITHUB_OUTPUT"

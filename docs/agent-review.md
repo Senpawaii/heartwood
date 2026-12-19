@@ -31,7 +31,7 @@ The handoff starts every repo at `verified-pr` (human merges) and allows `auto-m
 
 | Criticality | Merge rule |
 |---|---|
-| low (grimoire-lab, Heartwood docs) | `agent-review` success, then merge. No human review |
+| low (grimoire-lab, Heartwood docs) | `agent-review` success, then merge. No human review. **This is a policy only** until the status is posted and made a required check |
 | high (anything touching credentials, money, deletion) | agent review plus a human approval |
 
 Revert rate and escaped bugs are tracked from the first merge. If the revert rate rises, the repo goes back to human merge.
@@ -43,5 +43,6 @@ Revert rate and escaped bugs are tracked from the first merge. If the revert rat
 
 ## Still to decide
 
+- Require only `ci-ok` (never the `check (...)` matrix names, which are absent on docs-only PRs), plus the `agent-review` status once it exists.
 - Whether to require the `agent-review` status through branch protection. That is a repo setting only the owner can change.
 - The exact thresholds for moving a repo between criticality levels.
