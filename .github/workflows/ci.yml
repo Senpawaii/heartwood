@@ -12,6 +12,14 @@ jobs:
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: pnpm }
+      - name: No vendored agent skills
+        shell: bash
+        run: |
+          if git ls-files | grep -E '^(\.claude/skills/|skills-lock\.json$)'; then
+            echo "error: agent skills are installed by the environment setup script, not committed."
+            echo "fix: git rm -r --cached .claude/skills skills-lock.json  (see docs/archify.md)"
+            exit 1
+          fi
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm typecheck

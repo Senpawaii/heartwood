@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Heartwood target architecture",
+    "locale": "en",
+    "output": "architecture.html",
+    "quality_profile": "showcase"
+  },
+  "layout": { "mode": "auto" },
+  "components": [
+    { "id": "roots", "type": "external", "label": "Roots", "sublabel": "Issues, schedules, later Slack/Sentry", "detail": "Outer-loop triggers that create seeds. A seed carries goal, done_when checks, constraints, target repo and base ref, autonomy level and budget." },
+    { "id": "queue", "type": "messagebus", "label": "Seed queue", "sublabel": "Tasks waiting to run", "icon": "queue" },
+    { "id": "scheduler", "type": "backend", "label": "Scheduler", "sublabel": "Global, repo, provider caps", "tag": "Rust", "emphasis": true, "detail": "Concurrency caps at three levels (global, per repo, per provider) so subscription rate limits are respected, plus one lock per repo. State lives in SQLite, so a restart resumes or wilts an interrupted run and never loses it." },
+    { "id": "workers", "type": "backend", "label": "Branch workers", "sublabel": "One git worktree per branch", "detail": "Each agent run gets its own isolated worktree. A working tree is never shared between runs." },
+    { "id": "adapter", "type": "backend", "label": "Agent adapter", "sublabel": "detect, prepare, run, collect", "detail": "One trait. Claude Code headless first, then a generic command adapter so any logged-in CLI works. Arguments are passed as argv with no shell." },
+    { "id": "cli", "type": "external", "label": "Agent CLI", "sublabel": "Logged-in subscription session", "icon": "terminal", "detail": "Runs on the owner's machine with the owner's subscription login. No API keys and no pay-as-you-go CI." },
+    { "id": "evidence", "type": "backend", "label": "Evidence bundle", "sublabel": "Diff, screenshots, test output", "icon": "doc", "detail": "What the verifier and the human review: evidence, not just a diff." },
+    { "id": "verifier", "type": "security", "label": "Verifier", "sublabel": "Fresh run, other model if possible", "icon": "eye", "emphasis": true, "detail": "A separate run receives the patch, the evidence and the finish condition, and returns pass, fail or inconclusive with reasons. The owner run never verifies itself, and no agent merges on its own verdict." },
+    { "id": "landing", "type": "backend", "label": "Landing queue", "sublabel": "Rebase, re-check, merge by level", "emphasis": true, "detail": "Pins the verified commit, rebases onto the target branch and re-runs checks in a clean worktree. Refuses to land if the rebased diff differs from what was verified. Autonomy levels: draft, verified-pr (default), auto-merge for low-risk reversible changes only." },
+    { "id": "githost", "type": "external", "label": "Git host", "sublabel": "PRs; a human merges at verified-pr", "icon": "globe" },
+    { "id": "stop", "type": "backend", "label": "Stop the line", "sublabel": "Declined, failed or inconclusive", "icon": "stop", "detail": "Any stage can stop the line: triage says expected behaviour, repro says cannot reproduce, the fixer says too risky, the verifier fails or is inconclusive, landing sees a changed diff. Each is a recorded result and the run is marked wilted." },
+    { "id": "ledger", "type": "backend", "label": "Ledger and traces", "sublabel": "Tokens, cost, limit usage, spans", "icon": "chart", "detail": "Every agent call is tagged with repo, seed, branch and stage. Budgets per seed and per repo, with a kill switch. tracing spans per stage, exportable to OpenTelemetry." },
+    { "id": "sqlite", "type": "database", "label": "SQLite state", "sublabel": "Seeds, runs, locks, growth rings", "detail": "Append-only decision log per run (time, stage, decision, reason, evidence pointer, result) plus queue, lock and ledger tables." },
+    { "id": "api", "type": "backend", "label": "Daemon API", "sublabel": "REST and SSE, generated TS types", "detail": "TypeScript types are generated from the Rust structs, so a changed struct breaks the UI build until the UI is fixed." },
+    { "id": "canopy", "type": "frontend", "label": "Canopy UI", "sublabel": "Queue, branches, evidence, ledger", "detail": "React web UI. Cost, status and logs stay plainly readable under any metaphor." }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "Heartwood daemon (Rust, owner's machine)", "wraps": ["queue", "scheduler", "workers", "adapter", "evidence", "verifier", "landing", "stop", "ledger", "sqlite", "api"] }
+  ],
+  "connections": [
+    { "id": "c-seed", "from": "roots", "to": "queue", "label": "Create seed", "variant": "emphasis" },
+    { "id": "c-next", "from": "queue", "to": "scheduler", "label": "Next seed", "variant": "emphasis" },
+    { "id": "c-start", "from": "scheduler", "to": "workers", "label": "Start branch", "variant": "emphasis" },
+    { "id": "c-run", "from": "workers", "to": "adapter", "label": "Run task" },
+    { "id": "c-cli", "from": "adapter", "to": "cli", "label": "argv, no shell" },
+    { "id": "c-proof", "from": "workers", "to": "evidence", "label": "Patch and proof", "variant": "emphasis" },
+    { "id": "c-verify", "from": "evidence", "to": "verifier", "label": "Exact patch + done_when", "variant": "emphasis" },
+    { "id": "c-pass", "from": "verifier", "to": "landing", "label": "Pass", "variant": "emphasis" },
+    { "id": "c-land", "from": "landing", "to": "githost", "label": "PR or merge", "variant": "emphasis" },
+    { "id": "c-decline", "from": "workers", "to": "stop", "label": "Declined: repro, risk", "variant": "dashed" },
+    { "id": "c-fail", "from": "verifier", "to": "stop", "label": "Fail or inconclusive", "variant": "dashed" },
+    { "id": "c-diff", "from": "landing", "to": "stop", "label": "Diff changed", "variant": "dashed" },
+    { "id": "c-usage", "from": "adapter", "to": "ledger", "label": "Usage per call", "variant": "dashed" },
+    { "id": "c-budget", "from": "ledger", "to": "scheduler", "label": "Budget kill switch", "variant": "dashed" },
+    { "id": "c-state", "from": "scheduler", "to": "sqlite", "label": "State, locks, resume" },
+    { "id": "c-rings", "from": "stop", "to": "sqlite", "label": "Wilted record", "variant": "dashed" },
+    { "id": "c-read", "from": "sqlite", "to": "api", "label": "Read model" },
+    { "id": "c-ui", "from": "api", "to": "canopy", "label": "JSON and SSE" }
+  ],
+  "cards": [
+    { "dot": "rose", "title": "Stop the line", "items": ["Triage, repro, fixer, verifier and landing can each decline.", "A decline is a recorded result, not an error."] },
+    { "dot": "emerald", "title": "Landing guard", "items": ["Landing re-runs checks on the rebased commit.", "If the diff differs from what was verified, it refuses."] },
+    { "dot": "amber", "title": "Provisional", "items": ["Names follow the handoff's tree vocabulary and may change.", "The real concurrency ceiling depends on subscription limits and is not yet measured."] }
+  ]
+}
