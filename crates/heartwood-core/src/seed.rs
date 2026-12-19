@@ -69,6 +69,10 @@ pub enum SeedError {
     #[error("repo.url is empty: give the repository to work on")]
     EmptyRepoUrl,
     #[error(
+        "repo.url {0:?} is not usable: give a repository URL or path that does not start with '-'"
+    )]
+    BadRepoUrl(String),
+    #[error(
         "repo.base_ref {0:?} is not usable: give a branch or tag name that does not start with '-'"
     )]
     BadBaseRef(String),
@@ -112,8 +116,11 @@ impl Seed {
                 });
             }
         }
-        if self.repo.url.trim().is_empty() {
+        let url = self.repo.url.trim();
+        if url.is_empty() {
             errors.push(SeedError::EmptyRepoUrl);
+        } else if url.starts_with('-') {
+            errors.push(SeedError::BadRepoUrl(self.repo.url.clone()));
         }
         let base = self.repo.base_ref.trim();
         if base.is_empty() || base.starts_with('-') {
@@ -194,6 +201,16 @@ mod tests {
         assert!(matches!(
             s.validate().unwrap_err()[..],
             [SeedError::BadBaseRef(_)]
+        ));
+    }
+
+    #[test]
+    fn a_repo_url_starting_with_a_dash_is_rejected_to_stop_option_injection() {
+        let mut s = seed();
+        s.repo.url = "--upload-pack=touch /tmp/x".into();
+        assert!(matches!(
+            s.validate().unwrap_err()[..],
+            [SeedError::BadRepoUrl(_)]
         ));
     }
 

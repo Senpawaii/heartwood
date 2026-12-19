@@ -55,6 +55,10 @@ pub enum AdapterError {
         code: Option<i32>,
         stderr: String,
     },
+    #[error(
+        "{program} did not finish within {seconds} seconds and was stopped: set a smaller budget or a longer timeout"
+    )]
+    TimedOut { program: String, seconds: u64 },
     #[error("could not read the agent's result: {0}")]
     Parse(String),
 }

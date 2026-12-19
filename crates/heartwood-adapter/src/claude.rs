@@ -1,5 +1,7 @@
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use heartwood_core::Usage;
 use serde::Deserialize;
@@ -11,7 +13,17 @@ pub struct ClaudeCodeAdapter {
     program: String,
     permission_mode: String,
     allowed_tools: Vec<String>,
+    timeout: Duration,
 }
+
+/// Variables that would move a run off the logged-in subscription.
+const BILLING_ENV: [&str; 5] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
 
 impl Default for ClaudeCodeAdapter {
     fn default() -> Self {
@@ -21,16 +33,18 @@ impl Default for ClaudeCodeAdapter {
             allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep"]
                 .map(String::from)
                 .to_vec(),
+            timeout: Duration::from_secs(30 * 60),
         }
     }
 }
 
 #[derive(Deserialize)]
 struct ResultMessage {
+    #[serde(rename = "type")]
+    kind: String,
+    subtype: String,
     #[serde(default)]
     is_error: bool,
-    #[serde(default)]
-    subtype: String,
     #[serde(default)]
     terminal_reason: Option<String>,
     #[serde(default)]
@@ -70,6 +84,12 @@ impl ClaudeCodeAdapter {
         self
     }
 
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
     fn args(&self, request: &RunRequest) -> Vec<String> {
         let mut args: Vec<String> = ["-p", "--output-format", "json", "--no-session-persistence"]
             .map(String::from)
@@ -90,17 +110,19 @@ impl ClaudeCodeAdapter {
         args
     }
 
-    /// The prompt goes on stdin. `ANTHROPIC_API_KEY` is removed so a stray key can never switch
-    /// a subscription run to pay-as-you-go billing.
+    /// The prompt goes on stdin. Billing and provider variables are removed so a stray key can
+    /// never switch a subscription run to pay-as-you-go billing or another provider.
     fn command(&self, request: &RunRequest) -> Command {
         let mut command = Command::new(&self.program);
         command
             .args(self.args(request))
             .current_dir(&request.workdir)
-            .env_remove("ANTHROPIC_API_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for name in BILLING_ENV {
+            command.env_remove(name);
+        }
         command
     }
 
@@ -121,6 +143,12 @@ impl ClaudeCodeAdapter {
 fn parse_result(json: &str) -> Result<RunOutcome, AdapterError> {
     let message: ResultMessage =
         serde_json::from_str(json).map_err(|e| AdapterError::Parse(e.to_string()))?;
+    if message.kind != "result" {
+        return Err(AdapterError::Parse(format!(
+            "expected a result message, got type {:?}",
+            message.kind
+        )));
+    }
     let status = if message.is_error || message.subtype != "success" {
         let reason = message
             .terminal_reason
@@ -175,29 +203,73 @@ impl AgentAdapter for ClaudeCodeAdapter {
             .command(request)
             .spawn()
             .map_err(|e| self.spawn_error(e))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(request.prompt.as_bytes())
-                .map_err(|e| AdapterError::Spawn {
-                    program: self.program.clone(),
-                    source: e,
-                })?;
-        }
-        let output = child.wait_with_output().map_err(|e| AdapterError::Spawn {
+
+        // The prompt is written on its own thread so a large prompt or large output cannot
+        // deadlock. A write error means the child exited early; its exit status and stderr,
+        // collected below, say why.
+        let prompt = request.prompt.clone().into_bytes();
+        let stdin = child.stdin.take();
+        thread::spawn(move || {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(&prompt);
+            }
+        });
+        let stdout = thread::spawn({
+            let pipe = child.stdout.take();
+            move || read_all(pipe)
+        });
+        let stderr = thread::spawn({
+            let pipe = child.stderr.take();
+            move || read_all(pipe)
+        });
+
+        let status = wait_or_kill(&mut child, self.timeout).map_err(|e| AdapterError::Spawn {
             program: self.program.clone(),
             source: e,
         })?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        // A failed run (turn or budget limit) exits non-zero but still reports usage and cost on stdout.
-        match parse_result(stdout.trim()) {
-            Ok(outcome) => Ok(outcome),
-            Err(_) if !output.status.success() => Err(AdapterError::Exit {
+        let Some(status) = status else {
+            return Err(AdapterError::TimedOut {
                 program: self.program.clone(),
-                code: output.status.code(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                seconds: self.timeout.as_secs(),
+            });
+        };
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
+
+        // A failed run (turn or budget limit) exits non-zero but still reports usage and cost on stdout.
+        match parse_result(String::from_utf8_lossy(&stdout).trim()) {
+            Ok(outcome) => Ok(outcome),
+            Err(_) if !status.success() => Err(AdapterError::Exit {
+                program: self.program.clone(),
+                code: status.code(),
+                stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
             }),
             Err(e) => Err(e),
         }
+    }
+}
+
+fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut buffer);
+    }
+    buffer
+}
+
+/// Waits for the child, killing it at the deadline. Returns `None` when it was killed.
+fn wait_or_kill(child: &mut Child, timeout: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if started.elapsed() >= timeout {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -274,12 +346,38 @@ mod tests {
     }
 
     #[test]
-    fn a_stray_api_key_is_removed_so_runs_stay_on_the_subscription() {
+    fn billing_and_provider_variables_are_removed_so_runs_stay_on_the_subscription() {
         let command = ClaudeCodeAdapter::default().command(&request());
-        let removed = command
-            .get_envs()
-            .any(|(key, value)| key == "ANTHROPIC_API_KEY" && value.is_none());
-        assert!(removed);
+        for name in BILLING_ENV {
+            let removed = command
+                .get_envs()
+                .any(|(key, value)| key == name && value.is_none());
+            assert!(removed, "{name} is not removed");
+        }
+    }
+
+    #[test]
+    fn the_proxy_url_is_left_alone_because_some_hosts_need_it() {
+        let command = ClaudeCodeAdapter::default().command(&request());
+        assert!(
+            !command
+                .get_envs()
+                .any(|(key, _)| key == "ANTHROPIC_BASE_URL")
+        );
+    }
+
+    #[test]
+    fn json_that_is_not_a_result_message_is_a_parse_error() {
+        for json in [
+            "{}",
+            r#"{"type":"error","subtype":"x"}"#,
+            r#"{"type":"result"}"#,
+        ] {
+            assert!(
+                matches!(parse_result(json), Err(AdapterError::Parse(_))),
+                "{json}"
+            );
+        }
     }
 
     #[test]
@@ -293,5 +391,74 @@ mod tests {
             adapter.run(&request()),
             Err(AdapterError::NotInstalled { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    mod with_a_stand_in_program {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::*;
+
+        fn script(name: &str, body: &str) -> String {
+            let dir = std::env::temp_dir()
+                .join(format!("heartwood-claude-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("claude");
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        }
+
+        #[test]
+        fn an_early_exit_reports_stderr_and_the_exit_code_not_a_broken_pipe() {
+            let program = script("early", "echo 'not logged in' >&2; exit 3");
+            let mut r = request();
+            r.prompt = "x".repeat(1_000_000);
+            let error = ClaudeCodeAdapter::default()
+                .with_program(program)
+                .run(&r)
+                .unwrap_err();
+            match error {
+                AdapterError::Exit { code, stderr, .. } => {
+                    assert_eq!(code, Some(3));
+                    assert_eq!(stderr, "not logged in");
+                }
+                other => panic!("{other}"),
+            }
+        }
+
+        #[test]
+        fn a_non_zero_exit_with_a_result_on_stdout_is_an_outcome_not_an_error() {
+            let fixture =
+                include_str!("../tests/fixtures/claude-max-turns.json").replace('\n', " ");
+            let program = script(
+                "failed",
+                &format!("cat >/dev/null; echo '{fixture}'; exit 1"),
+            );
+            let outcome = ClaudeCodeAdapter::default()
+                .with_program(program)
+                .run(&request())
+                .unwrap();
+            assert_eq!(
+                outcome.status,
+                RunStatus::Failed {
+                    reason: "max_turns".into()
+                }
+            );
+        }
+
+        #[test]
+        fn a_hung_program_is_killed_at_the_timeout() {
+            let program = script("hang", "sleep 30");
+            let adapter = ClaudeCodeAdapter::default()
+                .with_program(program)
+                .with_timeout(Duration::from_millis(200));
+            let started = Instant::now();
+            assert!(matches!(
+                adapter.run(&request()),
+                Err(AdapterError::TimedOut { .. })
+            ));
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
     }
 }
