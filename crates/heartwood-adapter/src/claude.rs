@@ -316,9 +316,12 @@ fn kill_group(leader: u32) -> bool {
     false
 }
 
-/// Whether the child has exited, without reaping it (so its pid stays reserved).
+/// Whether the child has exited. Where `waitid` is available it does not reap the child, so its
+/// pid stays reserved while the group is swept. Elsewhere the child is reaped here, so the sweep
+/// is skipped (a recycled pid could be hit) and a leftover process can only delay output until
+/// the grace period ends.
 fn has_exited(child: &mut Child) -> std::io::Result<bool> {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     {
         use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
         if let Ok(pid) = i32::try_from(child.id()) {
@@ -341,6 +344,7 @@ fn wait_or_kill(child: &mut Child, timeout: Duration) -> std::io::Result<Option<
             // The leader is not reaped yet, so its pid cannot have been reused: stop whatever
             // the agent left running before reaping it, so it cannot hold the output pipes
             // open or keep spending usage after the run is over.
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
             kill_group(child.id());
             return Ok(Some(child.wait()?));
         }
