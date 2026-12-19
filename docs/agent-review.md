@@ -19,9 +19,9 @@ Sources: `code.claude.com/docs/en/code-review.md`, `code-review-pull-requests.md
 | Find | Narrow-focus reviewers in parallel: correctness, security, missing or weak checks, repo rules. Each sees the diff plus the files it touches |
 | Verify | A separate pass per finding tries to disprove it, using the code. Unproven findings are dropped |
 | Rank | Dedupe; label each finding Important, Nit or Pre-existing |
-| Post | A review summary on the PR, and a commit status named `agent-review` |
+| Post | A review summary comment on the PR, and a pass/fail signal the repo can require (see below) |
 
-**The gate is a commit status, not a workflow.** `agent-review` is `success` when no Important finding survives verification and `failure` otherwise. Posting a status through the GitHub API costs no Actions minutes. Branch protection can require it. The reviewer runs wherever an agent session runs, today a Claude Code session, and from Phase 2 the Heartwood verifier stage. The contract stays the same.
+**The gate signal.** The intended design is a commit status named `agent-review` (`success` when no Important finding survives verification, `failure` otherwise). Posting a status costs no Actions minutes and branch protection can require it. **Measured limit:** a cloud Claude Code session cannot post one. The session's GitHub proxy answers `403 Write access to this GitHub API path is not permitted` for `POST /repos/{owner}/{repo}/statuses/{sha}`. PR comments work. So the status can only be posted by something with its own token, such as the Heartwood daemon on the owner's server from Phase 2. Until then the signal is the review-record comment on the PR, written by the reviewing agent. The reviewer runs wherever an agent session runs, today a Claude Code session, and from Phase 2 the Heartwood verifier stage. The contract stays the same.
 
 **The reviewer never reviews its own work.** The verifier and the finders run as fresh sessions that do not share context with the author.
 
@@ -31,7 +31,7 @@ The handoff starts every repo at `verified-pr` (human merges) and allows `auto-m
 
 | Criticality | Merge rule |
 |---|---|
-| low (grimoire-lab, Heartwood docs) | `agent-review` success, then merge. No human review. **This is a policy only** until the status is posted and made a required check |
+| low (grimoire-lab, Heartwood docs) | review record on the PR with no open Important finding, `ci-ok` green, then merge. No human review. **This is a policy only** until a status is posted and made a required check |
 | high (anything touching credentials, money, deletion) | agent review plus a human approval |
 
 Revert rate and escaped bugs are tracked from the first merge. If the revert rate rises, the repo goes back to human merge.
@@ -44,5 +44,6 @@ Revert rate and escaped bugs are tracked from the first merge. If the revert rat
 ## Still to decide
 
 - Require only `ci-ok` (never the `check (...)` matrix names, which are absent on docs-only PRs), plus the `agent-review` status once it exists.
-- Whether to require the `agent-review` status through branch protection. That is a repo setting only the owner can change.
+- Where the `agent-review` status comes from, given the proxy limit above: the daemon on the owner's server, or a small workflow that checks for the review-record comment.
+- Whether to require `ci-ok` (and later the status) through branch protection. That is a repo setting only the owner can change.
 - The exact thresholds for moving a repo between criticality levels.
