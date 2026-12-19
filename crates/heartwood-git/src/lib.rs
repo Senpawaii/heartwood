@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -60,7 +61,25 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, GitError> {
         ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "true");
+        .env("GIT_ASKPASS", "true")
+        // Only these transports may run (no `fd::` or other remote helpers), and ssh fails
+        // instead of asking for a passphrase or host-key answer nobody will give.
+        .env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    // Variables that would point git at another repository or override the author we pass.
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "GIT_COMMITTER_DATE",
+    ] {
+        command.env_remove(name);
+    }
     let shown = args.join(" ");
     let ran =
         heartwood_proc::run_bounded(command, Vec::new(), GIT_TIMEOUT).map_err(GitError::Spawn)?;
@@ -92,23 +111,46 @@ fn fingerprint(text: &str) -> String {
 
 /// The shared clone of a repository: cloned on first use, fetched on every later use.
 #[derive(Debug, Clone)]
-pub struct Clone {
+pub struct SharedClone {
     pub path: PathBuf,
+}
+
+/// One daemon process owns a work root, so a process-wide lock is enough to keep two seeds for
+/// the same repository from cloning, fetching and adding worktrees on top of each other.
+static CLONE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    CLONE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Clones `url` under `root/repos/` the first time, otherwise fetches. `url` must already have
 /// passed the seed's URL allowlist; `--` keeps it from ever being read as an option anyway.
-pub fn ensure_clone(root: &Path, url: &str) -> Result<Clone, GitError> {
+/// The clone is made in a temporary directory and renamed, so an interrupted clone never leaves
+/// a half-populated repository that later runs would take for a good one.
+pub fn ensure_clone(root: &Path, url: &str) -> Result<SharedClone, GitError> {
+    let _guard = lock();
     let repos = root.join("repos");
     std::fs::create_dir_all(&repos).map_err(GitError::Spawn)?;
     let path = repos.join(fingerprint(url));
     if path.join(".git").exists() {
+        let origin = git(&path, &["config", "--get", "remote.origin.url"])?;
+        if origin != url {
+            return Err(GitError::Invalid(format!(
+                "{} belongs to {origin:?}, not {url:?}: two urls share one clone name, remove that directory",
+                path.display()
+            )));
+        }
         git(&path, &["fetch", "--prune", "--no-tags", "origin"])?;
     } else {
-        let target = path.to_string_lossy().into_owned();
+        let partial = repos.join(format!("{}.partial", fingerprint(url)));
+        let _ = std::fs::remove_dir_all(&partial);
+        let target = partial.to_string_lossy().into_owned();
         git(&repos, &["clone", "--no-tags", "--", url, &target])?;
+        std::fs::rename(&partial, &path).map_err(GitError::Spawn)?;
     }
-    Ok(Clone { path })
+    Ok(SharedClone { path })
 }
 
 /// A seed's isolated working copy on its own branch.
@@ -116,10 +158,12 @@ pub fn ensure_clone(root: &Path, url: &str) -> Result<Clone, GitError> {
 pub struct Worktree {
     pub path: PathBuf,
     pub branch: String,
+    /// The commit the branch started from; what "changed" is measured against.
+    start: String,
     clone: PathBuf,
 }
 
-impl Clone {
+impl SharedClone {
     /// Creates `root/work/<branch>` on a new `branch` starting at `origin/<base_ref>`.
     /// Refuses to reuse an existing branch or directory: a leftover from an earlier run is
     /// something a person should look at, not something to overwrite silently.
@@ -134,10 +178,27 @@ impl Clone {
                 "unusable branch name {branch:?}"
             )));
         }
+        let _guard = lock();
+        let exists = git(
+            &self.path,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .is_ok();
+        if exists {
+            return Err(GitError::Invalid(format!(
+                "branch {branch} already exists in {}: delete it (git branch -D) or pick a new seed id",
+                self.path.display()
+            )));
+        }
         let path = root.join("work").join(branch.replace('/', "_"));
         if path.exists() {
             return Err(GitError::Invalid(format!(
-                "{} already exists: remove that worktree (git worktree remove) or pick a new seed id",
+                "{} already exists: remove that worktree (git worktree remove) and delete its branch (git branch -D), or pick a new seed id",
                 path.display()
             )));
         }
@@ -148,8 +209,10 @@ impl Clone {
             &self.path,
             &["worktree", "add", "-b", branch, &target, &start],
         )?;
+        let start = git(&path, &["rev-parse", "HEAD"])?;
         Ok(Worktree {
             path,
+            start,
             branch: branch.to_string(),
             clone: self.path.clone(),
         })
@@ -161,28 +224,43 @@ impl Worktree {
         Ok(!git(&self.path, &["status", "--porcelain"])?.is_empty())
     }
 
-    /// Files changed against the starting point: committed, staged, unstaged and new. Renames
-    /// count as a deletion and an addition, so both paths are listed.
-    pub fn changed_files(&self, base_ref: &str) -> Result<Vec<String>, GitError> {
-        let base = format!("origin/{base_ref}");
+    /// Files changed since the worktree was created: committed, staged, unstaged and new.
+    /// Measured against the commit the branch started from, not the moving `origin/<base>`,
+    /// so upstream commits fetched later never show up as the agent's edits. Renames count as
+    /// a deletion and an addition, so both paths are listed. Paths are read NUL-separated, so
+    /// names with non-ASCII bytes, quotes or newlines come back as they are on disk.
+    pub fn changed_files(&self) -> Result<Vec<String>, GitError> {
         let mut files = Vec::new();
         for args in [
-            // Committed and uncommitted changes to files git already knows, against the base.
-            vec!["diff", "--name-only", "--no-renames", base.as_str(), "--"],
-            vec!["ls-files", "--others", "--exclude-standard"],
+            vec![
+                "diff",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                self.start.as_str(),
+                "--",
+            ],
+            vec!["ls-files", "-z", "--others", "--exclude-standard"],
         ] {
-            files.extend(git(&self.path, &args)?.lines().map(str::to_string));
+            files.extend(
+                git(&self.path, &args)?
+                    .split('\0')
+                    .filter(|f| !f.is_empty())
+                    .map(str::to_string),
+            );
         }
         files.sort();
         files.dedup();
         Ok(files)
     }
 
-    /// Stages everything and commits it. Returns the new commit, or `None` when nothing changed,
-    /// so "the agent did nothing" is visible rather than an empty commit.
+    /// Stages everything and commits it. Returns the branch's head, or `None` when the branch is
+    /// still where it started, so "the agent did nothing" is visible rather than an empty commit.
     pub fn commit_all(&self, message: &str, author: &Author) -> Result<Option<String>, GitError> {
         if !self.has_changes()? {
-            return Ok(None);
+            // The agent may have committed on its own: that work is still the seed's result.
+            let head = self.head()?;
+            return Ok((head != self.start).then_some(head));
         }
         git(&self.path, &["add", "--all"])?;
         let name = format!("user.name={}", author.name);
@@ -307,7 +385,7 @@ mod tests {
         std::fs::write(tree.path.join("a.txt"), "two\n").unwrap();
         std::fs::write(tree.path.join("b.txt"), "new\n").unwrap();
         assert_eq!(
-            tree.changed_files("main").unwrap(),
+            tree.changed_files().unwrap(),
             vec!["a.txt".to_string(), "b.txt".to_string()]
         );
         let sha = tree.commit_all("feat: change", &Author::default()).unwrap();
@@ -318,7 +396,7 @@ mod tests {
             "Heartwood <heartwood@users.noreply.github.com>|feat: change"
         );
         assert_eq!(
-            tree.changed_files("main").unwrap(),
+            tree.changed_files().unwrap(),
             vec!["a.txt".to_string(), "b.txt".to_string()]
         );
     }
@@ -401,6 +479,117 @@ mod tests {
         let url = format!("ext::sh -c touch% {}", marker.display());
         assert!(ensure_clone(&f.root, &url).is_err());
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn upstream_commits_fetched_later_are_not_the_agents_changes() {
+        let f = setup("moving");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/m1", "main")
+            .unwrap();
+        let seed = f.root.join("seed");
+        std::fs::write(seed.join("upstream.txt"), "u\n").unwrap();
+        git(&seed, &["add", "."]).unwrap();
+        git(
+            &seed,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "up",
+            ],
+        )
+        .unwrap();
+        git(
+            &seed,
+            &["push", "-q", "--", f.origin.to_str().unwrap(), "main"],
+        )
+        .unwrap();
+        ensure_clone(&f.root, &url(&f)).unwrap();
+        assert_eq!(tree.changed_files().unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn odd_file_names_come_back_exactly() {
+        let f = setup("names");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/n1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("é \"q\".md"), "x").unwrap();
+        assert_eq!(
+            tree.changed_files().unwrap(),
+            vec!["é \"q\".md".to_string()]
+        );
+    }
+
+    #[test]
+    fn work_the_agent_committed_itself_is_not_reported_as_nothing() {
+        let f = setup("selfcommit");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/c1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("x.txt"), "x").unwrap();
+        git(&tree.path, &["add", "."]).unwrap();
+        git(
+            &tree.path,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@a",
+                "commit",
+                "-q",
+                "-m",
+                "mine",
+            ],
+        )
+        .unwrap();
+        let head = tree.head().unwrap();
+        assert_eq!(
+            tree.commit_all("unused", &Author::default()).unwrap(),
+            Some(head)
+        );
+    }
+
+    #[test]
+    fn two_seeds_for_one_repository_can_start_at_once() {
+        let f = setup("race");
+        let (root, origin) = (f.root.clone(), url(&f));
+        let handles: Vec<_> = (0..4)
+            .map(|n| {
+                let (root, origin) = (root.clone(), origin.clone());
+                std::thread::spawn(move || {
+                    let clone = ensure_clone(&root, &origin).unwrap();
+                    clone
+                        .create_worktree(&root, &format!("heartwood/r{n}"), "main")
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_leftover_branch_is_refused_with_the_right_advice() {
+        let f = setup("leftover");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/l1", "main")
+            .unwrap();
+        tree.remove().unwrap();
+        let error = clone
+            .create_worktree(&f.root, "heartwood/l1", "main")
+            .unwrap_err();
+        assert!(error.to_string().contains("git branch -D"), "{error}");
     }
 
     #[test]

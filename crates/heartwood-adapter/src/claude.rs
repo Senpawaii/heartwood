@@ -83,12 +83,14 @@ impl ClaudeCodeAdapter {
         self
     }
 
-    /// Lets the agent run these commands (and only these, plus read-only ones the CLI always
-    /// allows) so it can run the seed's own checks and fix what they report. Rule form
-    /// `Bash(<program> <args>:*)` was confirmed against the real CLI: it allows the command and
-    /// anything that continues it. A command with a space, parenthesis or colon in an argument
-    /// cannot be written as a rule and is left out, so the agent is denied rather than
-    /// over-permitted.
+    /// Lets the agent run exactly these commands (plus the read-only ones the CLI always
+    /// allows) so it can run the seed's own checks and fix what they report. The rule form
+    /// `Bash(<program> <args>)` was confirmed against the real CLI to match only that exact
+    /// command: `pnpm lint --fix` and `pnpm lint && pnpm build` were denied under
+    /// `Bash(pnpm lint)`. An exact rule matters because a prefix rule would let the agent append
+    /// arguments such as `--config <file it wrote>` and run its own code as a "check".
+    /// A command with anything beyond plain tokens (`[A-Za-z0-9_./=@+-]`) cannot be written
+    /// safely as a rule and is left out, so the agent is denied rather than over-permitted.
     #[must_use]
     pub fn allowing_commands<'a>(
         mut self,
@@ -96,11 +98,15 @@ impl ClaudeCodeAdapter {
     ) -> Self {
         for argv in commands {
             let expressible = !argv.is_empty()
-                && argv
-                    .iter()
-                    .all(|a| !a.is_empty() && !a.contains([' ', '(', ')', ':', '*', ',']));
+                && argv.iter().all(|a| {
+                    !a.is_empty()
+                        && a.chars().all(|c| {
+                            c.is_ascii_alphanumeric()
+                                || matches!(c, '_' | '.' | '/' | '=' | '@' | '+' | '-')
+                        })
+                });
             if expressible {
-                let rule = format!("Bash({}:*)", argv.join(" "));
+                let rule = format!("Bash({})", argv.join(" "));
                 if !self.allowed_tools.contains(&rule) {
                     self.allowed_tools.push(rule);
                 }
@@ -438,7 +444,7 @@ mod tests {
         #[test]
         fn commands_become_bash_rules_and_inexpressible_ones_are_left_out() {
             let pnpm_lint: Vec<String> = vec!["pnpm".into(), "lint".into()];
-            let spaced: Vec<String> = vec!["sh".into(), "-c".into(), "a b".into()];
+            let spaced: Vec<String> = vec!["sh".into(), "-c".into(), "a; b".into()];
             let adapter = ClaudeCodeAdapter::default().allowing_commands([
                 pnpm_lint.as_slice(),
                 pnpm_lint.as_slice(),
@@ -448,7 +454,7 @@ mod tests {
             let index = tools.iter().position(|a| a == "--allowedTools").unwrap();
             assert_eq!(
                 tools[index + 1],
-                "Read,Edit,Write,Glob,Grep,Bash(pnpm lint:*)"
+                "Read,Edit,Write,Glob,Grep,Bash(pnpm lint)"
             );
         }
 
