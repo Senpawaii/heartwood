@@ -91,25 +91,27 @@ impl ClaudeCodeAdapter {
     /// arguments such as `--config <file it wrote>` and run its own code as a "check".
     /// A command with anything beyond plain tokens (`[A-Za-z0-9_./=@+-]`) cannot be written
     /// safely as a rule and is left out, so the agent is denied rather than over-permitted.
+    /// The commands `allowing_commands` cannot write as a safe rule. The caller should report
+    /// these: the agent will be denied them, so it cannot run those checks itself.
+    pub fn inexpressible<'a>(
+        commands: impl IntoIterator<Item = &'a [String]>,
+    ) -> Vec<&'a [String]> {
+        commands
+            .into_iter()
+            .filter(|argv| command_rule(argv).is_none())
+            .collect()
+    }
+
     #[must_use]
     pub fn allowing_commands<'a>(
         mut self,
         commands: impl IntoIterator<Item = &'a [String]>,
     ) -> Self {
         for argv in commands {
-            let expressible = !argv.is_empty()
-                && argv.iter().all(|a| {
-                    !a.is_empty()
-                        && a.chars().all(|c| {
-                            c.is_ascii_alphanumeric()
-                                || matches!(c, '_' | '.' | '/' | '=' | '@' | '+' | '-')
-                        })
-                });
-            if expressible {
-                let rule = format!("Bash({})", argv.join(" "));
-                if !self.allowed_tools.contains(&rule) {
-                    self.allowed_tools.push(rule);
-                }
+            if let Some(rule) = command_rule(argv)
+                && !self.allowed_tools.contains(&rule)
+            {
+                self.allowed_tools.push(rule);
             }
         }
         self
@@ -166,6 +168,16 @@ impl ClaudeCodeAdapter {
             }
         }
     }
+}
+
+fn command_rule(argv: &[String]) -> Option<String> {
+    let plain = |a: &String| {
+        !a.is_empty()
+            && a.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '=' | '@' | '+' | '-')
+            })
+    };
+    (!argv.is_empty() && argv.iter().all(plain)).then(|| format!("Bash({})", argv.join(" ")))
 }
 
 fn parse_result(json: &str) -> Result<RunOutcome, AdapterError> {
