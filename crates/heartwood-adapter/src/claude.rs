@@ -83,16 +83,9 @@ impl ClaudeCodeAdapter {
         self
     }
 
-    /// Lets the agent run exactly these commands (plus the read-only ones the CLI always
-    /// allows) so it can run the seed's own checks and fix what they report. The rule form
-    /// `Bash(<program> <args>)` was confirmed against the real CLI to match only that exact
-    /// command: `pnpm lint --fix` and `pnpm lint && pnpm build` were denied under
-    /// `Bash(pnpm lint)`. An exact rule matters because a prefix rule would let the agent append
-    /// arguments such as `--config <file it wrote>` and run its own code as a "check".
-    /// A command with anything beyond plain tokens (`[A-Za-z0-9_./=@+-]`) cannot be written
-    /// safely as a rule and is left out, so the agent is denied rather than over-permitted.
     /// The commands `allowing_commands` cannot write as a safe rule. The caller should report
     /// these: the agent will be denied them, so it cannot run those checks itself.
+    #[must_use]
     pub fn inexpressible<'a>(
         commands: impl IntoIterator<Item = &'a [String]>,
     ) -> Vec<&'a [String]> {
@@ -102,6 +95,14 @@ impl ClaudeCodeAdapter {
             .collect()
     }
 
+    /// Lets the agent run exactly these commands (plus the read-only ones the CLI always
+    /// allows) so it can run the seed's own checks and fix what they report. The rule form
+    /// `Bash(<program> <args>)` was confirmed against the real CLI to match only that exact
+    /// command: `pnpm lint --fix` and `pnpm lint && pnpm build` were denied under
+    /// `Bash(pnpm lint)`. An exact rule matters because a prefix rule would let the agent append
+    /// arguments such as `--config <file it wrote>` and run its own code as a "check".
+    /// A command with anything beyond plain tokens (`[A-Za-z0-9_./=@+-]`) cannot be written
+    /// safely as a rule and is left out, so the agent is denied rather than over-permitted.
     #[must_use]
     pub fn allowing_commands<'a>(
         mut self,

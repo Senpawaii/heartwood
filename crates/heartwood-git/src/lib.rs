@@ -208,7 +208,19 @@ impl SharedClone {
         branch: &str,
         base_ref: &str,
     ) -> Result<Worktree, GitError> {
-        if branch.is_empty() || branch.starts_with('-') || branch.contains("..") {
+        // A strict charset, so no two branch names can map to one directory ('%' is excluded
+        // because it is the escape for '/').
+        let plain = branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'));
+        if branch.is_empty()
+            || !plain
+            || branch.starts_with(['-', '.', '/'])
+            || branch.ends_with(['/', '.'])
+            || branch.contains("..")
+            || branch.contains("//")
+            || branch.ends_with(".lock")
+        {
             return Err(GitError::Invalid(format!(
                 "unusable branch name {branch:?}"
             )));
@@ -281,21 +293,28 @@ impl Worktree {
     /// The agent has write access to this directory, so before work is committed or published
     /// check it is still on its own branch and that branch still grew from where it started.
     fn verify_branch(&self) -> Result<(), GitError> {
-        let on = self.git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
-        if on != self.branch {
+        // `symbolic-ref` names the full ref, unlike `--abbrev-ref`, which can be ambiguous when a
+        // tag or remote shares the short name. Fails on a detached HEAD.
+        let on = self
+            .git(&["symbolic-ref", "-q", "HEAD"])
+            .unwrap_or_else(|_| "a detached HEAD".to_string());
+        if on != format!("refs/heads/{}", self.branch) {
             return Err(GitError::Invalid(format!(
                 "the worktree is on {on:?}, not {:?}: the agent changed branches, so its work was not published",
                 self.branch
             )));
         }
-        self.git(&["merge-base", "--is-ancestor", &self.start, "HEAD"])
-            .map(|_| ())
-            .map_err(|_| {
-                GitError::Invalid(format!(
+        match self.git(&["merge-base", "--is-ancestor", &self.start, "HEAD"]) {
+            Ok(_) => Ok(()),
+            // Exit code 1 is git's answer "not an ancestor"; anything else is a real failure.
+            Err(GitError::Failed { how, .. }) if how == "exited with code 1" => {
+                Err(GitError::Invalid(format!(
                     "branch {} no longer contains its starting commit {}: the agent rewrote its history, so its work was not published",
                     self.branch, self.start
-                ))
-            })
+                )))
+            }
+            Err(other) => Err(other),
+        }
     }
 
     pub fn has_changes(&self) -> Result<bool, GitError> {
@@ -750,6 +769,18 @@ mod tests {
         let first = ensure_clone(&f.root, &with_slash).unwrap();
         let again = ensure_clone(&f.root, &with_slash).unwrap();
         assert_eq!(first.path, again.path);
+    }
+
+    #[test]
+    fn branch_names_that_could_share_a_directory_are_refused() {
+        let f = setup("names2");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        for bad in ["a%2Fb", "-x", "a..b", "a//b", "x.lock", "has space", "a/"] {
+            assert!(
+                clone.create_worktree(&f.root, bad, "main").is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
