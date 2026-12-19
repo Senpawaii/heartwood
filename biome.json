@@ -6,6 +6,7 @@
       "!**/dist",
       "!**/node_modules",
       "!**/.archify",
+      "!**/target",
       "!docs/architecture.html",
       "!**/.claude/skills/archify",
       "!skills-lock.json",
