@@ -7,5 +7,5 @@ coverage
 
 # Archify scratch output (specs live in docs/*.archify.json)
 .archify/
-.claude/skills/
+.claude/skills/archify/
 skills-lock.json

@@ -2,36 +2,60 @@ name: ci
 on:
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md"]
 
-# A newer push to the same PR cancels the older run. Runs on main are never cancelled.
+# A newer push to the same PR cancels the older run. Every commit on main keeps its own run.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
-  check:
-    # Pull requests run on Linux only. main also runs Windows, which costs more of the free allowance.
-    strategy:
-      matrix:
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","windows-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+  # Always runs and is cheap. Guards the repo and decides whether the full check is needed.
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
     steps:
       - uses: actions/checkout@v4
       - name: No vendored agent skills
-        shell: bash
         run: |
-          if git ls-files | grep -E '^(\.claude/skills/|skills-lock\.json$)'; then
+          if git ls-files | grep -E '^(\.claude/skills/archify/|skills-lock\.json$)'; then
             echo "error: agent skills are installed by the environment setup script, not committed."
-            echo "fix: git rm -r --cached .claude/skills skills-lock.json  (see docs/archify.md)"
+            echo "fix: git rm -r --cached --ignore-unmatch .claude/skills/archify skills-lock.json  (see docs/archify.md)"
             exit 1
           fi
+      - name: Decide whether code changed
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files" --jq '.[].filename')
+          # Docs-only means every changed file is under docs/ or is a Markdown file outside .claude/.
+          if echo "$files" | grep -qvE '^docs/|^[^.][^/]*\.md$|^(packages|apps)/[^ ]*\.md$'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Skipped (counts as passing) on docs-only pull requests.
+  check:
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 20 || 10 }}
+    steps:
+      - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: pnpm }

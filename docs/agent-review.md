@@ -1,6 +1,6 @@
 # Agent review: replacing human PR review
 
-Status: **design, partly implemented.** The owner does not review PRs; independent agents do. This replicates what Anthropic publishes about its own pipeline, within two constraints: subscription only, and GitHub Actions minutes used sparingly.
+Status: **design only. Nothing enforces it yet:** no reviewer is automated, no `agent-review` status is posted, and branch protection does not require it. Until that exists, the gate is a rule the agent following this document applies by hand. The owner does not review PRs; independent agents do. This replicates what Anthropic publishes about its own pipeline, within two constraints: subscription only, and GitHub Actions minutes used sparingly.
 
 ## What Anthropic does (docs-stated)
 
