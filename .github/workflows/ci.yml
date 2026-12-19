@@ -13,22 +13,33 @@ permissions:
   contents: read
   pull-requests: read
 
+env:
+  # Installer-managed agent skills are installed by the environment setup script, never committed.
+  # Add the folder of any other third-party skill here and in .gitignore.
+  VENDORED_SKILLS: '^(\.claude/skills/archify/|skills-lock\.json$)'
+
 jobs:
-  # Always runs and is cheap. Guards the repo and decides whether the full check is needed.
+  # Cheap, always runs, and nothing else waits on it.
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: No vendored agent skills
+        run: |
+          if git ls-files | grep -E "$VENDORED_SKILLS"; then
+            echo "error: agent skills are installed by the environment setup script, not committed."
+            echo "fix: git rm -r --cached --ignore-unmatch .claude/skills/archify skills-lock.json  (see docs/archify.md)"
+            exit 1
+          fi
+
+  # Decides whether the full check is needed. Any doubt means yes.
   scope:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       code: ${{ steps.scope.outputs.code }}
     steps:
-      - uses: actions/checkout@v4
-      - name: No vendored agent skills
-        run: |
-          if git ls-files | grep -E '^(\.claude/skills/archify/|skills-lock\.json$)'; then
-            echo "error: agent skills are installed by the environment setup script, not committed."
-            echo "fix: git rm -r --cached --ignore-unmatch .claude/skills/archify skills-lock.json  (see docs/archify.md)"
-            exit 1
-          fi
       - name: Decide whether code changed
         id: scope
         env:
@@ -37,15 +48,18 @@ jobs:
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files" --jq '.[].filename')
-          # Docs-only means every changed file is under docs/ or is a Markdown file outside .claude/.
-          if echo "$files" | grep -qvE '^docs/|^[^.][^/]*\.md$|^(packages|apps)/[^ ]*\.md$'; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
+          if ! files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files" --jq '.[].filename'); then
+            echo "could not list files; running the full check"
+            echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # Docs-only: every changed file is a Markdown, image, HTML or JSON file under docs/, or a Markdown file at the repo root.
+          if [ -n "$files" ] && ! echo "$files" | grep -qvE '^docs/[^ ]+\.(md|png|html|json)$|^[A-Za-z0-9_-]+\.md$'; then
             echo "code=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=true" >> "$GITHUB_OUTPUT"
           fi
 
-  # Skipped (counts as passing) on docs-only pull requests.
+  # Skipped on docs-only pull requests.
   check:
     needs: scope
     if: needs.scope.outputs.code == 'true'
@@ -63,3 +77,15 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
+
+  # The one check to require in branch protection. Always reports, and passes when check was skipped.
+  ci-ok:
+    needs: [guard, scope, check]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Fail if anything failed or was cancelled
+        run: |
+          echo '${{ toJSON(needs) }}' | grep -E '"result": "(failure|cancelled)"' && exit 1
+          echo "ok"

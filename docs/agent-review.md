@@ -1,6 +1,6 @@
 # Agent review: replacing human PR review
 
-Status: **design only. Nothing enforces it yet:** no reviewer is automated, no `agent-review` status is posted, and branch protection does not require it. Until that exists, the gate is a rule the agent following this document applies by hand. The owner does not review PRs; independent agents do. This replicates what Anthropic publishes about its own pipeline, within two constraints: subscription only, and GitHub Actions minutes used sparingly.
+Status: **design only. Nothing mechanical enforces the review gate yet.** No reviewer is automated, no `agent-review` status is posted, and branch protection requires nothing. What stands between a PR and `main` today is the agent responsible for that PR: it must run an independent review (a fresh `/code-review` session, not the author's context), fix every Important finding, and re-review the pushed branch before merging. The owner has delegated that responsibility and does not review PRs. The CI job `ci-ok` is the single check to require once branch protection is turned on. The owner does not review PRs; independent agents do. This replicates what Anthropic publishes about its own pipeline, within two constraints: subscription only, and GitHub Actions minutes used sparingly.
 
 ## What Anthropic does (docs-stated)
 
