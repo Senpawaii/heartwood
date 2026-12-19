@@ -16,7 +16,7 @@ permissions:
 env:
   # Installer-managed agent skills are installed by the environment setup script, never committed.
   # Add the folder of any other third-party skill here and in .gitignore.
-  VENDORED_SKILLS: '^(\.claude/skills/archify/|skills-lock\.json$)'
+  VENDORED_SKILLS: '(^|/)(\.claude/skills/archify/|skills-lock\.json$)'
 
 jobs:
   # Cheap, always runs, and nothing else waits on it.
@@ -48,7 +48,7 @@ jobs:
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          if ! files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files" --jq '.[].filename'); then
+          if ! files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files" --jq '.[] | .filename, (.previous_filename // empty)'); then
             echo "could not list files; running the full check"
             echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
@@ -86,6 +86,6 @@ jobs:
     timeout-minutes: 2
     steps:
       - name: Fail if anything failed or was cancelled
-        run: |
-          echo '${{ toJSON(needs) }}' | grep -E '"result": "(failure|cancelled)"' && exit 1
-          echo "ok"
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+      - run: echo ok

@@ -1,6 +1,6 @@
 # Agent review: replacing human PR review
 
-Status: **design only. Nothing mechanical enforces the review gate yet.** No reviewer is automated, no `agent-review` status is posted, and branch protection requires nothing. What stands between a PR and `main` today is the agent responsible for that PR: it must run an independent review (a fresh `/code-review` session, not the author's context), fix every Important finding, and re-review the pushed branch before merging. The owner has delegated that responsibility and does not review PRs. The CI job `ci-ok` is the single check to require once branch protection is turned on. The owner does not review PRs; independent agents do. This replicates what Anthropic publishes about its own pipeline, within two constraints: subscription only, and GitHub Actions minutes used sparingly.
+Status: **design only. Nothing mechanical enforces the review gate yet.** No reviewer is automated, no `agent-review` status is posted, and branch protection requires nothing. Today the gate is the agent responsible for each PR: it runs an independent review (a fresh `/code-review` session, not the author's context), fixes every Important finding, and re-reviews the pushed branch before merging. The owner does not review PRs and has delegated that responsibility. The CI job `ci-ok` is the single check to require once branch protection is turned on. This replicates what Anthropic publishes about its own pipeline, within two constraints: subscription only, and GitHub Actions minutes used sparingly.
 
 ## What Anthropic does (docs-stated)
 
@@ -12,7 +12,7 @@ Sources: `code.claude.com/docs/en/code-review.md`, `code-review-pull-requests.md
 - Not published: the agent prompts and the verifier internals. Everything below about those is our design, not a copy.
 - Managed Code Review is a Team/Enterprise product. It is not available on an individual subscription.
 
-## Our replica
+## Our replica (proposed)
 
 | Stage | What we do |
 |---|---|
@@ -25,7 +25,7 @@ Sources: `code.claude.com/docs/en/code-review.md`, `code-review-pull-requests.md
 
 **The reviewer never reviews its own work.** The verifier and the finders run as fresh sessions that do not share context with the author.
 
-## Autonomy and criticality
+## Autonomy and criticality (proposed)
 
 The handoff starts every repo at `verified-pr` (human merges) and allows `auto-merge` only after the revert rate holds. The owner has chosen agent review instead of a human for these repos. That is a per-repo setting, `criticality`:
 
