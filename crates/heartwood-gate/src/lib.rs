@@ -29,6 +29,17 @@ pub enum CheckOutcome {
     },
 }
 
+impl std::fmt::Display for CheckOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Passed => write!(f, "PASSED"),
+            Self::Failed { reason } => write!(f, "FAILED: {reason}"),
+            Self::TimedOut { millis } => write!(f, "TIMED OUT after {millis} ms"),
+            Self::NotRunnable { reason } => write!(f, "NOT RUNNABLE: {reason}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckResult {
     pub name: String,
@@ -100,7 +111,7 @@ fn run_check(check: &Check, workdir: &Path, timeout: Duration) -> CheckResult {
         Ok(ran) => match ran.status {
             None => finish(
                 CheckOutcome::TimedOut {
-                    seconds: timeout.as_secs(),
+                    millis: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                 },
                 String::new(),
             ),
@@ -129,7 +140,7 @@ fn tail(text: &str) -> String {
     text.chars().skip(count - OUTPUT_TAIL_CHARS).collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -210,7 +221,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(
             report.results[0].outcome,
-            CheckOutcome::TimedOut { seconds: 0 }
+            CheckOutcome::TimedOut { millis: 300 }
         );
         assert!(!report.passed());
     }

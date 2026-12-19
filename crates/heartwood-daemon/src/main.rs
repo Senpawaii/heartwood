@@ -48,8 +48,8 @@ fn gate(path: &str, workdir: &str) -> ExitCode {
     let report = run_gate(&seed.done_when, &PathBuf::from(workdir), CHECK_TIMEOUT);
     for result in &report.results {
         println!(
-            "{:?} {} ({} ms)",
-            result.outcome, result.name, result.duration_ms
+            "{} {} ({} ms)",
+            result.name, result.outcome, result.duration_ms
         );
         if result.outcome != CheckOutcome::Passed && !result.output_tail.is_empty() {
             println!("{}", result.output_tail);
