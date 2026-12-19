@@ -123,6 +123,8 @@ impl ClaudeCodeAdapter {
         for name in BILLING_ENV {
             command.env_remove(name);
         }
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         command
     }
 
@@ -244,6 +246,14 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 code: status.code(),
                 stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
             }),
+            Err(AdapterError::Parse(reason)) => Err(AdapterError::Parse(format!(
+                "{reason}; stdout began {:?}, stderr was {:?}",
+                String::from_utf8_lossy(&stdout)
+                    .chars()
+                    .take(200)
+                    .collect::<String>(),
+                String::from_utf8_lossy(&stderr).trim()
+            ))),
             Err(e) => Err(e),
         }
     }
@@ -257,6 +267,22 @@ fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
     buffer
 }
 
+/// Kills the agent and everything it started. The agent runs in its own process group, so tool
+/// subprocesses cannot outlive it, keep spending usage, or hold the output pipes open.
+fn kill_tree(child: &mut Child) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, killpg};
+        use nix::unistd::Pid;
+        if let Ok(pid) = i32::try_from(child.id())
+            && killpg(Pid::from_raw(pid), Signal::SIGKILL).is_ok()
+        {
+            return Ok(());
+        }
+    }
+    child.kill()
+}
+
 /// Waits for the child, killing it at the deadline. Returns `None` when it was killed.
 fn wait_or_kill(child: &mut Child, timeout: Duration) -> std::io::Result<Option<ExitStatus>> {
     let started = Instant::now();
@@ -265,7 +291,7 @@ fn wait_or_kill(child: &mut Child, timeout: Duration) -> std::io::Result<Option<
             return Ok(Some(status));
         }
         if started.elapsed() >= timeout {
-            child.kill()?;
+            kill_tree(child)?;
             child.wait()?;
             return Ok(None);
         }
@@ -445,6 +471,40 @@ mod tests {
                     reason: "max_turns".into()
                 }
             );
+        }
+
+        #[test]
+        fn a_timeout_also_kills_what_the_agent_started() {
+            let pid_file =
+                std::env::temp_dir().join(format!("heartwood-grandchild-{}", std::process::id()));
+            let program = script(
+                "tree",
+                &format!("sleep 60 &\necho $! > {}\nwait", pid_file.display()),
+            );
+            let adapter = ClaudeCodeAdapter::default()
+                .with_program(program)
+                .with_timeout(Duration::from_millis(500));
+            assert!(matches!(
+                adapter.run(&request()),
+                Err(AdapterError::TimedOut { .. })
+            ));
+            let pid = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .to_string();
+            let alive = || {
+                Command::new("kill")
+                    .args(["-0", &pid])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while alive() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!alive(), "grandchild {pid} is still running");
         }
 
         #[test]

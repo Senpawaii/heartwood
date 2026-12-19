@@ -13,11 +13,15 @@ pub struct Usage {
 impl Usage {
     /// Adds another call's usage. Cost stays unknown only while no call has reported one.
     pub fn add(&mut self, other: &Usage) {
-        self.input_tokens += other.input_tokens;
-        self.output_tokens += other.output_tokens;
-        self.cache_creation_tokens += other.cache_creation_tokens;
-        self.cache_read_tokens += other.cache_read_tokens;
-        self.duration_ms += other.duration_ms;
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_creation_tokens = self
+            .cache_creation_tokens
+            .saturating_add(other.cache_creation_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        self.duration_ms = self.duration_ms.saturating_add(other.duration_ms);
         self.cost_usd = match (self.cost_usd, other.cost_usd) {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
@@ -50,6 +54,14 @@ mod tests {
         assert_eq!(total.cache_read_tokens, 8);
         assert_eq!(total.duration_ms, 10);
         assert_eq!(total.cost_usd, Some(0.75));
+    }
+
+    #[test]
+    fn counters_saturate_instead_of_overflowing_on_hostile_input() {
+        let mut total = usage(None);
+        total.duration_ms = u64::MAX;
+        total.add(&usage(None));
+        assert_eq!(total.duration_ms, u64::MAX);
     }
 
     #[test]

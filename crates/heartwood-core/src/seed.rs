@@ -73,13 +73,42 @@ pub enum SeedError {
     )]
     BadRepoUrl(String),
     #[error(
-        "repo.base_ref {0:?} is not usable: give a branch or tag name that does not start with '-'"
+        "repo.base_ref {0:?} is not usable: use a branch or tag name made of letters, digits, '/', '.', '_' or '-', not starting with '-' or '.', with no '..'"
     )]
     BadBaseRef(String),
     #[error("budget.max_cost_usd must be a positive number")]
     BadMaxCost,
     #[error("budget.max_turns must be at least 1")]
     BadMaxTurns,
+}
+
+/// An allowlist, because git treats forms such as `ext::` and `fd::` as commands to run.
+fn is_safe_repo_url(url: &str) -> bool {
+    let no_controls = !url.chars().any(|c| c.is_control() || c == ' ');
+    let known_form = url.starts_with("https://")
+        || url.starts_with("ssh://")
+        || url.starts_with('/')
+        || url
+            .strip_prefix("git@")
+            .is_some_and(|rest| rest.contains(':') && !rest.starts_with(':'));
+    no_controls && known_form && !url.contains("::")
+}
+
+/// A strict subset of git's ref-name rules.
+#[allow(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "git ref names are case sensitive"
+)]
+fn is_safe_ref(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+        && !name.starts_with(['-', '.', '/'])
+        && !name.ends_with(['/', '.'])
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.ends_with(".lock")
 }
 
 impl Seed {
@@ -119,11 +148,10 @@ impl Seed {
         let url = self.repo.url.trim();
         if url.is_empty() {
             errors.push(SeedError::EmptyRepoUrl);
-        } else if url.starts_with('-') {
+        } else if !is_safe_repo_url(url) {
             errors.push(SeedError::BadRepoUrl(self.repo.url.clone()));
         }
-        let base = self.repo.base_ref.trim();
-        if base.is_empty() || base.starts_with('-') {
+        if !is_safe_ref(&self.repo.base_ref) {
             errors.push(SeedError::BadBaseRef(self.repo.base_ref.clone()));
         }
         if self

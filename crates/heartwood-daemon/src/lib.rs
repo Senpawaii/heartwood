@@ -44,7 +44,7 @@ mod tests {
         path
     }
 
-    const GOOD: &str = r#"{"id":"s1","goal":"g","done_when":[{"name":"t","argv":["true"]}],"repo":{"url":"u","base_ref":"main"}}"#;
+    const GOOD: &str = r#"{"id":"s1","goal":"g","done_when":[{"name":"t","argv":["true"]}],"repo":{"url":"https://example.com/r.git","base_ref":"main"}}"#;
 
     #[test]
     fn loads_a_valid_seed() {
