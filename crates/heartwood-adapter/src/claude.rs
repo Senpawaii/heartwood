@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -222,14 +223,8 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 let _ = stdin.write_all(&prompt);
             }
         });
-        let stdout = thread::spawn({
-            let pipe = child.stdout.take();
-            move || read_all(pipe)
-        });
-        let stderr = thread::spawn({
-            let pipe = child.stderr.take();
-            move || read_all(pipe)
-        });
+        let stdout = spawn_reader(child.stdout.take());
+        let stderr = spawn_reader(child.stderr.take());
 
         let group = child.id();
         let status = wait_or_kill(&mut child, self.timeout).map_err(|e| AdapterError::Spawn {
@@ -245,15 +240,15 @@ impl AgentAdapter for ClaudeCodeAdapter {
         // Whatever the agent started and left running is stopped now, so it cannot hold the
         // output pipes open or keep spending usage after the run is over.
         kill_group(group);
-        let stdout = stdout.join().unwrap_or_default();
-        let stderr = stderr.join().unwrap_or_default();
+        let stdout = collect(&stdout);
+        let stderr = collect(&stderr);
 
         // A failed run (turn or budget limit) exits non-zero but still reports usage and cost on stdout.
         match parse_result(String::from_utf8_lossy(&stdout).trim()) {
             Ok(mut outcome) => {
                 if !status.success() && outcome.status == RunStatus::Completed {
                     outcome.status = RunStatus::Failed {
-                        reason: format!("the agent exited with code {:?}", status.code()),
+                        reason: describe_exit(status),
                     };
                 }
                 Ok(outcome)
@@ -276,12 +271,38 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 }
 
-fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
-    let mut buffer = Vec::new();
-    if let Some(mut pipe) = pipe {
-        let _ = pipe.read_to_end(&mut buffer);
+fn describe_exit(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return format!("the agent was killed by signal {signal}");
+        }
     }
-    buffer
+    match status.code() {
+        Some(code) => format!("the agent exited with code {code}"),
+        None => "the agent exited without a status".to_string(),
+    }
+}
+
+/// How long to wait for output after the agent has exited. A process that escaped the agent's
+/// group (for example via `setsid`) can keep a pipe open, so the wait is bounded.
+const OUTPUT_GRACE: Duration = Duration::from_secs(5);
+
+fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        let _ = sender.send(buffer);
+    });
+    receiver
+}
+
+fn collect(receiver: &mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+    receiver.recv_timeout(OUTPUT_GRACE).unwrap_or_default()
 }
 
 /// Kills the agent's process group: the agent and everything it started. The agent runs in its
@@ -534,6 +555,10 @@ mod tests {
                 adapter.run(&request()),
                 Err(AdapterError::TimedOut { .. })
             ));
+            let pid_deadline = Instant::now() + Duration::from_secs(5);
+            while !pid_file.exists() && Instant::now() < pid_deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
             let pid = std::fs::read_to_string(&pid_file)
                 .unwrap()
                 .trim()
@@ -601,6 +626,19 @@ mod tests {
         }
 
         #[test]
+        fn a_process_that_escaped_the_group_cannot_hang_the_run() {
+            if Command::new("setsid").arg("--version").output().is_err() {
+                return;
+            }
+            let program = script("escaped", "cat >/dev/null; setsid sleep 30 &\nexit 0");
+            let started = Instant::now();
+            let _ = ClaudeCodeAdapter::default()
+                .with_program(program)
+                .run(&request());
+            assert!(started.elapsed() < Duration::from_secs(20));
+        }
+
+        #[test]
         fn a_success_result_with_a_non_zero_exit_is_not_reported_as_completed() {
             let fixture = include_str!("../tests/fixtures/claude-success.json").replace('\n', " ");
             let program = script(
@@ -614,7 +652,7 @@ mod tests {
             assert_eq!(
                 outcome.status,
                 RunStatus::Failed {
-                    reason: "the agent exited with code Some(9)".into()
+                    reason: "the agent exited with code 9".into()
                 }
             );
         }

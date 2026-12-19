@@ -89,10 +89,20 @@ fn is_safe_repo_url(url: &str) -> bool {
         return false;
     }
     let host_ok = |rest: &str| rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[');
+    // The authority ends at the first '/'; only it may hold user info, so an '@' in the path
+    // cannot hide a host that starts with '-'.
+    let authority_ok = |rest: &str| {
+        let authority = rest.split('/').next().unwrap_or_default();
+        host_ok(
+            authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host),
+        )
+    };
     if let Some(rest) = url.strip_prefix("https://") {
-        host_ok(rest.rsplit_once('@').map_or(rest, |(_, host)| host))
+        authority_ok(rest)
     } else if let Some(rest) = url.strip_prefix("ssh://") {
-        host_ok(rest.rsplit_once('@').map_or(rest, |(_, host)| host))
+        authority_ok(rest)
     } else if let Some(rest) = url.strip_prefix("git@") {
         host_ok(rest) && rest.contains(':')
     } else {
@@ -236,6 +246,24 @@ mod tests {
             s.validate().unwrap_err()[..],
             [SeedError::BadBaseRef(_)]
         ));
+    }
+
+    #[test]
+    fn an_at_sign_in_the_path_cannot_hide_a_host_starting_with_a_dash() {
+        for url in [
+            "ssh://-oProxyCommand=touch${IFS}/tmp/x/a@b",
+            "https://-bad/path@host",
+        ] {
+            let mut s = seed();
+            s.repo.url = url.into();
+            assert!(
+                matches!(s.validate().unwrap_err()[..], [SeedError::BadRepoUrl(_)]),
+                "{url}"
+            );
+        }
+        let mut s = seed();
+        s.repo.url = "ssh://git@github.com/owner/repo@2.git".into();
+        assert!(s.validate().is_ok());
     }
 
     #[test]
