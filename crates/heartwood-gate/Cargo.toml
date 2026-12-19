@@ -1,0 +1,13 @@
+[package]
+name = "heartwood-gate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+heartwood-core.workspace = true
+heartwood-proc.workspace = true
+
+[lints]
+workspace = true

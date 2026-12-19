@@ -10,6 +10,6 @@ Checked by CI (`cargo fmt --check`, `cargo clippy --locked --workspace --all-tar
 | Seed types use `deny_unknown_fields`; types that read another tool's output do not | A typo in a seed must fail loudly, not silently drop a check. A new field in the agent CLI's output must not break parsing |
 | Error messages name the fix | The agent that broke the rule sees the message at that moment, so the message is the guidance |
 
-Crate boundaries are the dependency graph: `heartwood-core` depends on nothing internal, `heartwood-adapter` on core, `heartwood-daemon` on core (it will depend on the adapter once it runs agents). A crate that needs something from a later one fails to compile.
+Crate boundaries are the dependency graph: `heartwood-core` depends on nothing internal; `heartwood-proc` (bounded child processes: deadline, own process group, no orphans) on nothing internal; `heartwood-adapter` on core and proc; `heartwood-gate` (runs a seed's `done_when` checks) on core and proc; `heartwood-daemon` on core and gate (it will depend on the adapter once it runs agents). A crate that needs something from a later one fails to compile. Anything that runs a child process goes through `heartwood-proc`, so the timeout and cleanup rules exist once.
 
 Live tests that spend subscription usage are `#[ignore]` and need `HEARTWOOD_LIVE=1`.

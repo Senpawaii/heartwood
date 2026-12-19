@@ -25,7 +25,7 @@ name = "heartwood-adapter"
 version = "0.0.0"
 dependencies = [
  "heartwood-core",
- "nix",
+ "heartwood-proc",
  "serde",
  "serde_json",
  "thiserror",
@@ -45,8 +45,24 @@ name = "heartwood-daemon"
 version = "0.0.0"
 dependencies = [
  "heartwood-core",
+ "heartwood-gate",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "heartwood-gate"
+version = "0.0.0"
+dependencies = [
+ "heartwood-core",
+ "heartwood-proc",
+]
+
+[[package]]
+name = "heartwood-proc"
+version = "0.0.0"
+dependencies = [
+ "nix",
 ]
 
 [[package]]
