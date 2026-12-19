@@ -93,11 +93,8 @@ fn is_safe_repo_url(url: &str) -> bool {
     // cannot hide a host that starts with '-'.
     let authority_ok = |rest: &str| {
         let authority = rest.split('/').next().unwrap_or_default();
-        host_ok(
-            authority
-                .rsplit_once('@')
-                .map_or(authority, |(_, host)| host),
-        )
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        host_ok(authority) && host_ok(host)
     };
     if let Some(rest) = url.strip_prefix("https://") {
         authority_ok(rest)
@@ -253,6 +250,7 @@ mod tests {
         for url in [
             "ssh://-oProxyCommand=touch${IFS}/tmp/x/a@b",
             "https://-bad/path@host",
+            "ssh://-oProxyCommand=x@github.com/o/r",
         ] {
             let mut s = seed();
             s.repo.url = url.into();

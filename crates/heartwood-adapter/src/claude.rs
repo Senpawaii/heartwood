@@ -226,7 +226,6 @@ impl AgentAdapter for ClaudeCodeAdapter {
         let stdout = spawn_reader(child.stdout.take());
         let stderr = spawn_reader(child.stderr.take());
 
-        let group = child.id();
         let status = wait_or_kill(&mut child, self.timeout).map_err(|e| AdapterError::Spawn {
             program: self.program.clone(),
             source: e,
@@ -237,9 +236,6 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 seconds: self.timeout.as_secs(),
             });
         };
-        // Whatever the agent started and left running is stopped now, so it cannot hold the
-        // output pipes open or keep spending usage after the run is over.
-        kill_group(group);
         let stdout = collect(&stdout);
         let stderr = collect(&stderr);
 
@@ -320,12 +316,33 @@ fn kill_group(leader: u32) -> bool {
     false
 }
 
+/// Whether the child has exited, without reaping it (so its pid stays reserved).
+fn has_exited(child: &mut Child) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+        if let Ok(pid) = i32::try_from(child.id()) {
+            let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+            return match waitid(Id::Pid(nix::unistd::Pid::from_raw(pid)), flags) {
+                Ok(WaitStatus::StillAlive) => Ok(false),
+                Ok(_) => Ok(true),
+                Err(e) => Err(std::io::Error::from(e)),
+            };
+        }
+    }
+    Ok(child.try_wait()?.is_some())
+}
+
 /// Waits for the child, killing it at the deadline. Returns `None` when it was killed.
 fn wait_or_kill(child: &mut Child, timeout: Duration) -> std::io::Result<Option<ExitStatus>> {
     let started = Instant::now();
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
+        if has_exited(child)? {
+            // The leader is not reaped yet, so its pid cannot have been reused: stop whatever
+            // the agent left running before reaping it, so it cannot hold the output pipes
+            // open or keep spending usage after the run is over.
+            kill_group(child.id());
+            return Ok(Some(child.wait()?));
         }
         if started.elapsed() >= timeout {
             if !kill_group(child.id()) {
