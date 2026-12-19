@@ -83,6 +83,41 @@ impl ClaudeCodeAdapter {
         self
     }
 
+    /// The commands `allowing_commands` cannot write as a safe rule. The caller should report
+    /// these: the agent will be denied them, so it cannot run those checks itself.
+    #[must_use]
+    pub fn inexpressible<'a>(
+        commands: impl IntoIterator<Item = &'a [String]>,
+    ) -> Vec<&'a [String]> {
+        commands
+            .into_iter()
+            .filter(|argv| command_rule(argv).is_none())
+            .collect()
+    }
+
+    /// Lets the agent run exactly these commands (plus the read-only ones the CLI always
+    /// allows) so it can run the seed's own checks and fix what they report. The rule form
+    /// `Bash(<program> <args>)` was confirmed against the real CLI to match only that exact
+    /// command: `pnpm lint --fix` and `pnpm lint && pnpm build` were denied under
+    /// `Bash(pnpm lint)`. An exact rule matters because a prefix rule would let the agent append
+    /// arguments such as `--config <file it wrote>` and run its own code as a "check".
+    /// A command with anything beyond plain tokens (`[A-Za-z0-9_./=@+-]`) cannot be written
+    /// safely as a rule and is left out, so the agent is denied rather than over-permitted.
+    #[must_use]
+    pub fn allowing_commands<'a>(
+        mut self,
+        commands: impl IntoIterator<Item = &'a [String]>,
+    ) -> Self {
+        for argv in commands {
+            if let Some(rule) = command_rule(argv)
+                && !self.allowed_tools.contains(&rule)
+            {
+                self.allowed_tools.push(rule);
+            }
+        }
+        self
+    }
+
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -134,6 +169,16 @@ impl ClaudeCodeAdapter {
             }
         }
     }
+}
+
+fn command_rule(argv: &[String]) -> Option<String> {
+    let plain = |a: &String| {
+        !a.is_empty()
+            && a.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '=' | '@' | '+' | '-')
+            })
+    };
+    (!argv.is_empty() && argv.iter().all(plain)).then(|| format!("Bash({})", argv.join(" ")))
 }
 
 fn parse_result(json: &str) -> Result<RunOutcome, AdapterError> {
@@ -407,6 +452,23 @@ mod tests {
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path.display().to_string()
+        }
+
+        #[test]
+        fn commands_become_bash_rules_and_inexpressible_ones_are_left_out() {
+            let pnpm_lint: Vec<String> = vec!["pnpm".into(), "lint".into()];
+            let spaced: Vec<String> = vec!["sh".into(), "-c".into(), "a; b".into()];
+            let adapter = ClaudeCodeAdapter::default().allowing_commands([
+                pnpm_lint.as_slice(),
+                pnpm_lint.as_slice(),
+                spaced.as_slice(),
+            ]);
+            let tools = adapter.args(&request());
+            let index = tools.iter().position(|a| a == "--allowedTools").unwrap();
+            assert_eq!(
+                tools[index + 1],
+                "Read,Edit,Write,Glob,Grep,Bash(pnpm lint)"
+            );
         }
 
         #[test]

@@ -1,0 +1,13 @@
+[package]
+name = "heartwood-git"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+heartwood-proc.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
