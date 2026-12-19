@@ -21,7 +21,7 @@ pub enum CheckOutcome {
         reason: String,
     },
     TimedOut {
-        seconds: u64,
+        millis: u64,
     },
     /// The check could not start, for example the program is not installed.
     NotRunnable {
