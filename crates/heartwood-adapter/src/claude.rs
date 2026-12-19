@@ -42,6 +42,7 @@ impl Default for ClaudeCodeAdapter {
 struct ResultMessage {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
     subtype: String,
     #[serde(default)]
     is_error: bool,
@@ -152,11 +153,16 @@ fn parse_result(json: &str) -> Result<RunOutcome, AdapterError> {
         )));
     }
     let status = if message.is_error || message.subtype != "success" {
-        let reason = message
-            .terminal_reason
-            .clone()
-            .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| message.subtype.clone());
+        let reason = [
+            message.terminal_reason.as_deref(),
+            Some(message.subtype.as_str()).filter(|s| *s != "success"),
+            message.result.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|r| !r.trim().is_empty())
+        .unwrap_or("agent reported an error")
+        .to_string();
         RunStatus::Failed { reason }
     } else {
         RunStatus::Completed
@@ -225,6 +231,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
             move || read_all(pipe)
         });
 
+        let group = child.id();
         let status = wait_or_kill(&mut child, self.timeout).map_err(|e| AdapterError::Spawn {
             program: self.program.clone(),
             source: e,
@@ -235,12 +242,22 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 seconds: self.timeout.as_secs(),
             });
         };
+        // Whatever the agent started and left running is stopped now, so it cannot hold the
+        // output pipes open or keep spending usage after the run is over.
+        kill_group(group);
         let stdout = stdout.join().unwrap_or_default();
         let stderr = stderr.join().unwrap_or_default();
 
         // A failed run (turn or budget limit) exits non-zero but still reports usage and cost on stdout.
         match parse_result(String::from_utf8_lossy(&stdout).trim()) {
-            Ok(outcome) => Ok(outcome),
+            Ok(mut outcome) => {
+                if !status.success() && outcome.status == RunStatus::Completed {
+                    outcome.status = RunStatus::Failed {
+                        reason: format!("the agent exited with code {:?}", status.code()),
+                    };
+                }
+                Ok(outcome)
+            }
             Err(_) if !status.success() => Err(AdapterError::Exit {
                 program: self.program.clone(),
                 code: status.code(),
@@ -267,20 +284,19 @@ fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
     buffer
 }
 
-/// Kills the agent and everything it started. The agent runs in its own process group, so tool
-/// subprocesses cannot outlive it, keep spending usage, or hold the output pipes open.
-fn kill_tree(child: &mut Child) -> std::io::Result<()> {
+/// Kills the agent's process group: the agent and everything it started. The agent runs in its
+/// own group, so tool subprocesses cannot outlive it. A group that is already empty is not an error.
+fn kill_group(leader: u32) -> bool {
     #[cfg(unix)]
     {
         use nix::sys::signal::{Signal, killpg};
         use nix::unistd::Pid;
-        if let Ok(pid) = i32::try_from(child.id())
-            && killpg(Pid::from_raw(pid), Signal::SIGKILL).is_ok()
-        {
-            return Ok(());
+        if let Ok(pid) = i32::try_from(leader) {
+            return killpg(Pid::from_raw(pid), Signal::SIGKILL).is_ok();
         }
     }
-    child.kill()
+    let _ = leader;
+    false
 }
 
 /// Waits for the child, killing it at the deadline. Returns `None` when it was killed.
@@ -291,7 +307,9 @@ fn wait_or_kill(child: &mut Child, timeout: Duration) -> std::io::Result<Option<
             return Ok(Some(status));
         }
         if started.elapsed() >= timeout {
-            kill_tree(child)?;
+            if !kill_group(child.id()) {
+                let _ = child.kill();
+            }
             child.wait()?;
             return Ok(None);
         }
@@ -393,12 +411,40 @@ mod tests {
     }
 
     #[test]
+    fn an_error_flagged_as_success_reports_the_error_text_not_the_word_success() {
+        let json =
+            r#"{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key"}"#;
+        assert_eq!(
+            parse_result(json).unwrap().status,
+            RunStatus::Failed {
+                reason: "Invalid API key".into()
+            }
+        );
+        let bare = r#"{"type":"result","is_error":true,"total_cost_usd":0.2}"#;
+        let outcome = parse_result(bare).unwrap();
+        assert_eq!(
+            outcome.status,
+            RunStatus::Failed {
+                reason: "agent reported an error".into()
+            }
+        );
+        assert_eq!(outcome.usage.cost_usd, Some(0.2));
+    }
+
+    #[test]
+    fn a_result_without_a_subtype_is_a_failed_run_that_keeps_its_cost() {
+        let outcome = parse_result(r#"{"type":"result"}"#).unwrap();
+        assert_eq!(
+            outcome.status,
+            RunStatus::Failed {
+                reason: "agent reported an error".into()
+            }
+        );
+    }
+
+    #[test]
     fn json_that_is_not_a_result_message_is_a_parse_error() {
-        for json in [
-            "{}",
-            r#"{"type":"error","subtype":"x"}"#,
-            r#"{"type":"result"}"#,
-        ] {
+        for json in ["{}", r#"{"type":"error","subtype":"x"}"#] {
             assert!(
                 matches!(parse_result(json), Err(AdapterError::Parse(_))),
                 "{json}"
@@ -505,6 +551,72 @@ mod tests {
                 thread::sleep(Duration::from_millis(50));
             }
             assert!(!alive(), "grandchild {pid} is still running");
+        }
+
+        #[test]
+        fn a_background_process_holding_the_pipes_cannot_hang_a_finished_run() {
+            let fixture = include_str!("../tests/fixtures/claude-success.json").replace('\n', " ");
+            let pid_file =
+                std::env::temp_dir().join(format!("heartwood-bg-{}", std::process::id()));
+            let program = script(
+                "background",
+                &format!(
+                    "sleep 60 &\necho $! > {}\ncat >/dev/null\necho '{fixture}'",
+                    pid_file.display()
+                ),
+            );
+            let started = Instant::now();
+            let outcome = ClaudeCodeAdapter::default()
+                .with_program(program)
+                .run(&request())
+                .unwrap();
+            assert_eq!(outcome.status, RunStatus::Completed);
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "run waited for the background process"
+            );
+            let pid = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .to_string();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Command::new("kill")
+                .args(["-0", &pid])
+                .output()
+                .unwrap()
+                .status
+                .success()
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                !Command::new("kill")
+                    .args(["-0", &pid])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+
+        #[test]
+        fn a_success_result_with_a_non_zero_exit_is_not_reported_as_completed() {
+            let fixture = include_str!("../tests/fixtures/claude-success.json").replace('\n', " ");
+            let program = script(
+                "crashed",
+                &format!("cat >/dev/null; echo '{fixture}'; exit 9"),
+            );
+            let outcome = ClaudeCodeAdapter::default()
+                .with_program(program)
+                .run(&request())
+                .unwrap();
+            assert_eq!(
+                outcome.status,
+                RunStatus::Failed {
+                    reason: "the agent exited with code Some(9)".into()
+                }
+            );
         }
 
         #[test]

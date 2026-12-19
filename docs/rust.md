@@ -7,7 +7,7 @@ Checked by CI (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -
 | `unsafe_code = "forbid"` | Nothing here needs it, and a compile error is cheaper than a review comment |
 | clippy `all` and `pedantic` at warn, CI denies warnings | Pedantic catches the sloppy-but-compiling code agents tend to write. Three noisy lints are allowed in `Cargo.toml` (`module_name_repetitions`, `missing_errors_doc`, `must_use_candidate`) because they flag names and docs, not bugs |
 | `unwrap_used` and `expect_used` at warn | Production code returns errors. `clippy.toml` allows both in tests |
-| Seed and result types use `deny_unknown_fields` | A typo in a seed must fail loudly, not silently drop a check |
+| Seed types use `deny_unknown_fields`; types that read another tool's output do not | A typo in a seed must fail loudly, not silently drop a check. A new field in the agent CLI's output must not break parsing |
 | Error messages name the fix | The agent that broke the rule sees the message at that moment, so the message is the guidance |
 
 Crate boundaries are the dependency graph: `heartwood-core` depends on nothing internal, `heartwood-adapter` on core, `heartwood-daemon` on both. A crate that needs something from a later one fails to compile.

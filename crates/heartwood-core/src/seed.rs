@@ -82,16 +82,22 @@ pub enum SeedError {
     BadMaxTurns,
 }
 
-/// An allowlist, because git treats forms such as `ext::` and `fd::` as commands to run.
+/// An allowlist, because git treats forms such as `ext::` and `fd::` as commands to run, and
+/// ssh reads a host starting with '-' as an option.
 fn is_safe_repo_url(url: &str) -> bool {
-    let no_controls = !url.chars().any(|c| c.is_control() || c == ' ');
-    let known_form = url.starts_with("https://")
-        || url.starts_with("ssh://")
-        || url.starts_with('/')
-        || url
-            .strip_prefix("git@")
-            .is_some_and(|rest| rest.contains(':') && !rest.starts_with(':'));
-    no_controls && known_form && !url.contains("::")
+    if url.chars().any(|c| c.is_control() || c == ' ') || url.contains("::") {
+        return false;
+    }
+    let host_ok = |rest: &str| rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[');
+    if let Some(rest) = url.strip_prefix("https://") {
+        host_ok(rest.rsplit_once('@').map_or(rest, |(_, host)| host))
+    } else if let Some(rest) = url.strip_prefix("ssh://") {
+        host_ok(rest.rsplit_once('@').map_or(rest, |(_, host)| host))
+    } else if let Some(rest) = url.strip_prefix("git@") {
+        host_ok(rest) && rest.contains(':')
+    } else {
+        url.starts_with('/')
+    }
 }
 
 /// A strict subset of git's ref-name rules.
@@ -145,8 +151,8 @@ impl Seed {
                 });
             }
         }
-        let url = self.repo.url.trim();
-        if url.is_empty() {
+        let url = self.repo.url.as_str();
+        if url.trim().is_empty() {
             errors.push(SeedError::EmptyRepoUrl);
         } else if !is_safe_repo_url(url) {
             errors.push(SeedError::BadRepoUrl(self.repo.url.clone()));
