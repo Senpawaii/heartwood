@@ -1,0 +1,17 @@
+{
+  "type": "result",
+  "subtype": "error_max_turns",
+  "is_error": true,
+  "terminal_reason": "max_turns",
+  "num_turns": 2,
+  "result": null,
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "total_cost_usd": 0.0431837,
+  "duration_ms": 1125,
+  "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 10234,
+    "cache_read_input_tokens": 15037,
+    "output_tokens": 74
+  }
+}
