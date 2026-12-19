@@ -1,8 +1,5 @@
-use std::io::{Read, Write};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use heartwood_core::Usage;
 use serde::Deserialize;
@@ -118,15 +115,10 @@ impl ClaudeCodeAdapter {
         let mut command = Command::new(&self.program);
         command
             .args(self.args(request))
-            .current_dir(&request.workdir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .current_dir(&request.workdir);
         for name in BILLING_ENV {
             command.env_remove(name);
         }
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         command
     }
 
@@ -208,43 +200,26 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 
     fn run(&self, request: &RunRequest) -> Result<RunOutcome, AdapterError> {
-        let mut child = self
-            .command(request)
-            .spawn()
-            .map_err(|e| self.spawn_error(e))?;
-
-        // The prompt is written on its own thread so a large prompt or large output cannot
-        // deadlock. A write error means the child exited early; its exit status and stderr,
-        // collected below, say why.
-        let prompt = request.prompt.clone().into_bytes();
-        let stdin = child.stdin.take();
-        thread::spawn(move || {
-            if let Some(mut stdin) = stdin {
-                let _ = stdin.write_all(&prompt);
-            }
-        });
-        let stdout = spawn_reader(child.stdout.take());
-        let stderr = spawn_reader(child.stderr.take());
-
-        let status = wait_or_kill(&mut child, self.timeout).map_err(|e| AdapterError::Spawn {
-            program: self.program.clone(),
-            source: e,
-        })?;
-        let Some(status) = status else {
+        let ran = heartwood_proc::run_bounded(
+            self.command(request),
+            request.prompt.clone().into_bytes(),
+            self.timeout,
+        )
+        .map_err(|e| self.spawn_error(e))?;
+        let Some(status) = ran.status else {
             return Err(AdapterError::TimedOut {
                 program: self.program.clone(),
                 seconds: self.timeout.as_secs(),
             });
         };
-        let stdout = collect(&stdout);
-        let stderr = collect(&stderr);
+        let (stdout, stderr) = (ran.stdout, ran.stderr);
 
         // A failed run (turn or budget limit) exits non-zero but still reports usage and cost on stdout.
         match parse_result(String::from_utf8_lossy(&stdout).trim()) {
             Ok(mut outcome) => {
                 if !status.success() && outcome.status == RunStatus::Completed {
                     outcome.status = RunStatus::Failed {
-                        reason: describe_exit(status),
+                        reason: format!("the agent {}", heartwood_proc::describe_exit(status)),
                     };
                 }
                 Ok(outcome)
@@ -267,101 +242,12 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 }
 
-fn describe_exit(status: std::process::ExitStatus) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return format!("the agent was killed by signal {signal}");
-        }
-    }
-    match status.code() {
-        Some(code) => format!("the agent exited with code {code}"),
-        None => "the agent exited without a status".to_string(),
-    }
-}
-
-/// How long to wait for output after the agent has exited. A process that escaped the agent's
-/// group (for example via `setsid`) can keep a pipe open, so the wait is bounded.
-const OUTPUT_GRACE: Duration = Duration::from_secs(5);
-
-fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buffer = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut buffer);
-        }
-        let _ = sender.send(buffer);
-    });
-    receiver
-}
-
-fn collect(receiver: &mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
-    receiver.recv_timeout(OUTPUT_GRACE).unwrap_or_default()
-}
-
-/// Kills the agent's process group: the agent and everything it started. The agent runs in its
-/// own group, so tool subprocesses cannot outlive it. A group that is already empty is not an error.
-fn kill_group(leader: u32) -> bool {
-    #[cfg(unix)]
-    {
-        use nix::sys::signal::{Signal, killpg};
-        use nix::unistd::Pid;
-        if let Ok(pid) = i32::try_from(leader) {
-            return killpg(Pid::from_raw(pid), Signal::SIGKILL).is_ok();
-        }
-    }
-    let _ = leader;
-    false
-}
-
-/// Whether the child has exited. Where `waitid` is available it does not reap the child, so its
-/// pid stays reserved while the group is swept. Elsewhere the child is reaped here, so the sweep
-/// is skipped (a recycled pid could be hit) and a leftover process can only delay output until
-/// the grace period ends.
-fn has_exited(child: &mut Child) -> std::io::Result<bool> {
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-    {
-        use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
-        if let Ok(pid) = i32::try_from(child.id()) {
-            let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
-            return match waitid(Id::Pid(nix::unistd::Pid::from_raw(pid)), flags) {
-                Ok(WaitStatus::StillAlive) => Ok(false),
-                Ok(_) => Ok(true),
-                Err(e) => Err(std::io::Error::from(e)),
-            };
-        }
-    }
-    Ok(child.try_wait()?.is_some())
-}
-
-/// Waits for the child, killing it at the deadline. Returns `None` when it was killed.
-fn wait_or_kill(child: &mut Child, timeout: Duration) -> std::io::Result<Option<ExitStatus>> {
-    let started = Instant::now();
-    loop {
-        if has_exited(child)? {
-            // The leader is not reaped yet, so its pid cannot have been reused: stop whatever
-            // the agent left running before reaping it, so it cannot hold the output pipes
-            // open or keep spending usage after the run is over.
-            #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-            kill_group(child.id());
-            return Ok(Some(child.wait()?));
-        }
-        if started.elapsed() >= timeout {
-            if !kill_group(child.id()) {
-                let _ = child.kill();
-            }
-            child.wait()?;
-            return Ok(None);
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use std::thread;
+    use std::time::Instant;
 
     use super::*;
 

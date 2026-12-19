@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/heartwood-core", "crates/heartwood-adapter", "crates/heartwood-daemon"]
+members = ["crates/heartwood-core", "crates/heartwood-adapter", "crates/heartwood-proc", "crates/heartwood-gate", "crates/heartwood-daemon"]
 
 [workspace.package]
 version = "0.0.0"
@@ -14,6 +14,8 @@ serde_json = "1"
 thiserror = "2"
 heartwood-core = { path = "crates/heartwood-core" }
 heartwood-adapter = { path = "crates/heartwood-adapter" }
+heartwood-proc = { path = "crates/heartwood-proc" }
+heartwood-gate = { path = "crates/heartwood-gate" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
