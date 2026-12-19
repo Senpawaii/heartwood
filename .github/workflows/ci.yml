@@ -1,12 +1,81 @@
 name: ci
 on:
-  push: { branches: [main] }
+  push:
+    branches: [main]
   pull_request:
+
+# A newer push to the same PR cancels the older run. Every commit on main keeps its own run.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  # Installer-managed agent skills are installed by the environment setup script, never committed.
+  # Add the folder of any other third-party skill here and in .gitignore.
+  VENDORED_SKILLS: '(^|/)(\.claude/skills/archify/|skills-lock\.json$)'
+
 jobs:
+  # Cheap, always runs, and nothing else waits on it.
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: No vendored agent skills
+        run: |
+          if git ls-files | grep -E "$VENDORED_SKILLS"; then
+            echo "error: agent skills are installed by the environment setup script, not committed."
+            echo "fix: git rm -r --cached --ignore-unmatch .claude/skills/archify skills-lock.json  (see docs/archify.md)"
+            exit 1
+          fi
+
+  # Decides whether the full check is needed. Any doubt means yes.
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    steps:
+      - name: Decide whether code changed
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.number }}
+        run: |
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if ! files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)'); then
+            echo "could not list files; running the full check"
+            echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # The API lists at most 3000 files. If the list is shorter than the PR, run the full check.
+          if [ "$(gh api "repos/$REPO/pulls/$PR" --jq .changed_files 2>/dev/null || echo 99999)" -gt 2900 ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # Docs-only: every changed file is a Markdown or PNG file under docs/, or a Markdown file at the repo root.
+          # JSON is not skipped (lint covers it); the generated architecture.html is, because lint ignores it.
+          if [ -n "$files" ] && ! echo "$files" | grep -qvE '^docs/[^ ]+\.(md|png)$|^docs/architecture\.html$|^[A-Za-z0-9_-]+\.md$'; then
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Skipped on docs-only pull requests.
   check:
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     strategy:
-      matrix: { os: [ubuntu-latest, windows-latest] }
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 20 || 10 }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -16,3 +85,15 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
+
+  # The one check to require in branch protection. Always reports, and passes when check was skipped.
+  ci-ok:
+    needs: [guard, scope, check]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Fail if anything failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+      - run: echo ok
