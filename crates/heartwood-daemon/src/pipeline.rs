@@ -1,6 +1,6 @@
 //! One seed, one branch, one pull request.
 //!
-//! clone -> worktree -> agent -> gate -> (feed failures back once or twice) -> commit -> push -> PR.
+//! clone -> worktree -> agent -> gate -> (feed what failed back to the agent for another attempt) -> commit -> push -> PR.
 //! The gate is the only thing that decides "done": nothing is pushed unless every `done_when`
 //! check passed on the exact files that get committed.
 
@@ -283,7 +283,7 @@ fn publish(
         log.push(format!("push failed: {error}"));
         run.outcome = Outcome::PushFailed {
             branch: tree.branch.clone(),
-            message: error.to_string(),
+            message: format!("{error}; the commit is in {}", tree.clone_path().display()),
         };
         return Ok(());
     }
@@ -319,6 +319,7 @@ fn first_line(text: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or_default()
         .chars()
+        .filter(|c| !c.is_control())
         .take(100)
         .collect()
 }

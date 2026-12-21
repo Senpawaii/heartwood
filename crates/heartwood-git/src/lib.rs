@@ -557,7 +557,8 @@ impl Worktree {
     /// Removes the working directory and the local branch. What was pushed stays on `origin`.
     /// Leaving either behind would make the next run of the same seed id refuse to start.
     pub fn discard(&self) -> Result<(), GitError> {
-        let removed = self.remove();
+        let _guard = lock();
+        let removed = self.remove_locked();
         let deleted = git(&self.clone, &["branch", "-D", "--", &self.branch]).map(|_| ());
         removed.and(deleted)
     }
@@ -576,8 +577,18 @@ impl Worktree {
 
     /// Removes the working directory. The branch stays in the shared clone.
     pub fn remove(&self) -> Result<(), GitError> {
+        let _guard = lock();
+        self.remove_locked()
+    }
+
+    fn remove_locked(&self) -> Result<(), GitError> {
         let target = self.path.to_string_lossy().into_owned();
         git(&self.clone, &["worktree", "remove", "--force", &target]).map(|_| ())
+    }
+
+    /// The shared clone this worktree belongs to (where its branch lives).
+    pub fn clone_path(&self) -> &Path {
+        &self.clone
     }
 }
 

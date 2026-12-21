@@ -150,7 +150,7 @@ impl Seed {
         }
         if let Some(title) = &self.pr_title
             && (title.trim().is_empty()
-                || title.contains(['\n', '\r'])
+                || title.chars().any(char::is_control)
                 || title.chars().count() > 200)
         {
             errors.push(SeedError::BadPrTitle(title.clone()));
@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn a_multi_line_or_empty_pr_title_is_rejected() {
-        for title in ["", "  ", "a\nb"] {
+        for title in ["", "  ", "a\nb", "a\u{0}b", "a\tb"] {
             let mut s = seed();
             s.pr_title = Some(title.into());
             assert!(matches!(
