@@ -588,7 +588,23 @@ impl Worktree {
 
     fn remove_locked(&self) -> Result<(), GitError> {
         let target = self.path.to_string_lossy().into_owned();
-        git(&self.clone, &["worktree", "remove", "--force", &target]).map(|_| ())
+        // Twice `--force` also removes a locked worktree.
+        let removed = git(
+            &self.clone,
+            &["worktree", "remove", "--force", "--force", &target],
+        );
+        if removed.is_ok() {
+            return Ok(());
+        }
+        // Git could not do it (a file the OS will not delete, damaged metadata): delete the
+        // directory ourselves and let git forget the worktree, so the branch can go too.
+        let _ = std::fs::remove_dir_all(&self.path);
+        git(&self.clone, &["worktree", "prune"])?;
+        if self.path.exists() {
+            removed.map(|_| ())
+        } else {
+            Ok(())
+        }
     }
 
     /// The shared clone this worktree belongs to (where its branch lives).
@@ -1198,6 +1214,43 @@ mod tests {
         tree.restore_outside(&[]).unwrap();
         assert!(!tree.path.join("gen.lock").exists());
         assert!(tree.changed_files().unwrap().is_empty());
+    }
+
+    #[test]
+    fn discard_works_on_a_locked_worktree_and_frees_the_seed_id() {
+        let f = setup("locked");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/lk1", "main")
+            .unwrap();
+        git(
+            &clone.path,
+            &["worktree", "lock", tree.path.to_str().unwrap()],
+        )
+        .unwrap();
+        tree.discard().unwrap();
+        assert!(!tree.path.exists());
+        clone
+            .create_worktree(&f.root, "heartwood/lk1", "main")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_tag_is_not_accepted_as_the_base() {
+        let f = setup("tagbase");
+        let seed = f.root.join("seed");
+        git(&seed, &["tag", "v1.0"]).unwrap();
+        git(
+            &seed,
+            &["push", "-q", "--tags", "--", f.origin.to_str().unwrap()],
+        )
+        .unwrap();
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        assert!(
+            clone
+                .create_worktree(&f.root, "heartwood/tg1", "v1.0")
+                .is_err()
+        );
     }
 
     #[test]

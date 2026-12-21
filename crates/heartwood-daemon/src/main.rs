@@ -78,6 +78,11 @@ fn run(path: &str, work_root: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if seed.pr_title.is_none() {
+        eprintln!(
+            "note: the seed has no pr_title, so the commit and PR title will be a guess (chore: ...). Repositories that check titles need one."
+        );
+    }
     let commands: Vec<&[String]> = seed.done_when.iter().map(|c| c.argv.as_slice()).collect();
     for argv in ClaudeCodeAdapter::inexpressible(commands.iter().copied()) {
         eprintln!(
