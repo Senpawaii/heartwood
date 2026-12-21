@@ -13,8 +13,11 @@ name = "heartwood"
 path = "src/main.rs"
 
 [dependencies]
+heartwood-adapter.workspace = true
 heartwood-core.workspace = true
 heartwood-gate.workspace = true
+heartwood-git.workspace = true
+heartwood-proc.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 

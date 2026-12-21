@@ -44,8 +44,11 @@ dependencies = [
 name = "heartwood-daemon"
 version = "0.0.0"
 dependencies = [
+ "heartwood-adapter",
  "heartwood-core",
  "heartwood-gate",
+ "heartwood-git",
+ "heartwood-proc",
  "serde_json",
  "thiserror",
 ]
