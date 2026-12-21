@@ -155,6 +155,8 @@ fn drive(
     agent.prepare(&tree.path)?;
     let mut feedback: Option<String> = None;
     let mut stopped_early: Option<String> = None;
+    // Once any attempt reports no cost the running total is a lower bound, not a total.
+    let mut cost_unreported = false;
 
     while run.attempts < config.max_attempts.max(1) {
         let remaining = seed
@@ -163,8 +165,7 @@ fn drive(
             .map(|max| max - run.usage.cost_usd.unwrap_or(0.0));
         // A cap that cannot be measured cannot be enforced, so it ends the run rather than
         // letting every attempt through.
-        let unmeasurable =
-            seed.budget.max_cost_usd.is_some() && run.attempts > 0 && run.usage.cost_usd.is_none();
+        let unmeasurable = seed.budget.max_cost_usd.is_some() && cost_unreported;
         if unmeasurable || remaining.is_some_and(|r| r <= 0.0) {
             log.push("cost budget used up or not measurable: stopping".into());
             run.outcome = Outcome::BudgetExhausted;
@@ -181,6 +182,7 @@ fn drive(
             max_cost_usd: remaining,
         })?;
         run.usage.add(&outcome.usage);
+        cost_unreported |= outcome.usage.cost_usd.is_none();
         // Right away, so an agent that left its branch or rewrote history fails the run now
         // instead of after more paid attempts.
         tree.verify_branch()?;
@@ -507,6 +509,24 @@ mod tests {
         }
         fn run(&self, _: &RunRequest) -> Result<RunOutcome, AdapterError> {
             Err(AdapterError::Parse("boom".into()))
+        }
+    }
+
+    /// Reports its cost on the first attempt only, like an adapter that sometimes cannot.
+    struct CostOnce(EditingAgent);
+    impl AgentAdapter for CostOnce {
+        fn id(&self) -> &'static str {
+            "cost-once"
+        }
+        fn detect(&self) -> Result<Detected, AdapterError> {
+            self.0.detect()
+        }
+        fn run(&self, r: &RunRequest) -> Result<RunOutcome, AdapterError> {
+            let mut out = self.0.run(r)?;
+            if self.0.prompts().len() > 1 {
+                out.usage.cost_usd = None;
+            }
+            Ok(out)
         }
     }
 
@@ -916,6 +936,21 @@ mod tests {
             ),
             "done.txt"
         );
+    }
+
+    #[test]
+    fn one_unreported_cost_makes_the_running_total_untrustworthy_for_the_rest_of_the_run() {
+        let w = world("cost-once");
+        let agent = CostOnce(EditingAgent::new(0.6, |n, dir| {
+            std::fs::write(dir.join(format!("w{n}.txt")), "x").unwrap();
+        }));
+        let mut seed = seed_for(&w, "co1", &["test", "-f", "done.txt"]);
+        seed.budget.max_cost_usd = Some(1.0);
+        let mut cfg = config(&w);
+        cfg.max_attempts = 5;
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &cfg).unwrap();
+        assert_eq!(run.outcome, Outcome::BudgetExhausted, "{:?}", run.log);
+        assert_eq!(run.attempts, 2);
     }
 
     #[test]

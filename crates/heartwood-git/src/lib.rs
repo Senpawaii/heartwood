@@ -495,6 +495,13 @@ impl Worktree {
         paths: &[String],
     ) -> Result<Option<String>, GitError> {
         self.verify_branch()?;
+        // The published commit is always this one, with this message and author. Anything the
+        // agent committed itself (despite being told not to) is folded into the working tree
+        // first: the branch goes back to its start and the files stay as they are, so what is
+        // committed is exactly the gated file list and no commit or file outside it survives.
+        if self.head()? != self.start {
+            self.git(&["reset", "-q", "--mixed", &self.start])?;
+        }
         // A listed file that is gone and was never in the starting commit cannot be recorded
         // (a check may have consumed it); a listed file that is gone but was tracked is a
         // deletion and is recorded.
@@ -530,9 +537,7 @@ impl Worktree {
         ];
         staged.extend(paths.iter().map(String::as_str));
         if self.git(&staged)?.is_empty() {
-            // Nothing new to record: the agent may have committed the same work itself.
-            let head = self.head()?;
-            return Ok((head != self.start).then_some(head));
+            return Ok(None);
         }
         let name = format!("user.name={}", author.name);
         let email = format!("user.email={}", author.email);
@@ -1029,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_paths_with_work_the_agent_already_committed_is_not_an_error() {
+    fn work_the_agent_committed_itself_is_republished_as_our_own_commit() {
         let f = setup("selfcommit2");
         let clone = ensure_clone(&f.root, &url(&f)).unwrap();
         let tree = clone
@@ -1047,15 +1052,41 @@ mod tests {
                 "commit",
                 "-q",
                 "-m",
-                "mine",
+                "wip",
             ],
         )
         .unwrap();
-        let head = tree.head().unwrap();
-        let got = tree
-            .commit_paths("m", &Author::default(), &["x.txt".to_string()])
+        // The agent then deleted a file it had committed: it must not survive in history.
+        std::fs::write(tree.path.join("secret.txt"), "s").unwrap();
+        git(&tree.path, &["add", "."]).unwrap();
+        git(
+            &tree.path,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@a",
+                "commit",
+                "-q",
+                "-m",
+                "wip2",
+            ],
+        )
+        .unwrap();
+        std::fs::remove_file(tree.path.join("secret.txt")).unwrap();
+        let files = tree.changed_files().unwrap();
+        assert_eq!(files, vec!["x.txt".to_string()]);
+        tree.commit_paths("feat: ours", &Author::default(), &files)
+            .unwrap()
             .unwrap();
-        assert_eq!(got, Some(head));
+        assert_eq!(
+            git(&tree.path, &["log", "--format=%an|%s", "origin/main..HEAD"]).unwrap(),
+            "Heartwood|feat: ours"
+        );
+        assert_eq!(
+            git(&tree.path, &["ls-tree", "-r", "--name-only", "HEAD"]).unwrap(),
+            "a.txt\nx.txt"
+        );
     }
 
     #[test]
@@ -1144,14 +1175,15 @@ mod tests {
         )
         .unwrap();
         std::fs::write(tree.path.join("new.txt"), "n").unwrap();
-        let paths = vec!["a.txt".to_string(), "new.txt".to_string()];
+        let paths = tree.changed_files().unwrap();
+        assert_eq!(paths, vec!["a.txt".to_string(), "new.txt".to_string()]);
         assert!(
             tree.commit_paths("m", &Author::default(), &paths)
                 .unwrap()
                 .is_some()
         );
-        let shown = git(&tree.path, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
-        assert_eq!(shown, "new.txt");
+        let shown = git(&tree.path, &["show", "--name-status", "--format=", "HEAD"]).unwrap();
+        assert_eq!(shown, "D\ta.txt\nA\tnew.txt");
     }
 
     #[test]
