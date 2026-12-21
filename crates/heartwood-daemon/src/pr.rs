@@ -32,6 +32,12 @@ pub enum PrError {
 }
 
 pub trait PrOpener {
+    /// Whether this opener can open PRs for the repository. Checked before any work is done,
+    /// so an unsupported repository never costs an agent run.
+    fn supports(&self, _repo_url: &str) -> bool {
+        true
+    }
+
     /// Opens the PR and returns its URL.
     fn open(&self, repo_url: &str, pr: &PullRequest) -> Result<String, PrError>;
 }
@@ -51,6 +57,8 @@ pub fn github_slug(url: &str) -> Option<(String, String)> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
+    // `.` and `..` are made of allowed characters but would change the API path.
+    let valid = |part: &str| valid(part) && !part.starts_with('.');
     (valid(owner) && valid(repo)).then(|| (owner.to_string(), repo.to_string()))
 }
 
@@ -59,6 +67,10 @@ pub fn github_slug(url: &str) -> Option<(String, String)> {
 pub struct GhApiPrOpener;
 
 impl PrOpener for GhApiPrOpener {
+    fn supports(&self, repo_url: &str) -> bool {
+        github_slug(repo_url).is_some()
+    }
+
     fn open(&self, repo_url: &str, pr: &PullRequest) -> Result<String, PrError> {
         let (owner, repo) =
             github_slug(repo_url).ok_or_else(|| PrError::Unsupported(repo_url.to_string()))?;
@@ -153,6 +165,8 @@ mod tests {
             "https://github.com/a/b/c",
             "https://github.com/a b/c",
             "/local/path",
+            "https://github.com/../orgs",
+            "https://github.com/a/..",
         ] {
             assert_eq!(github_slug(url), None, "{url}");
         }

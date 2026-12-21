@@ -60,8 +60,11 @@ pub enum Outcome {
     GateFailed,
     /// The agent changed nothing. Nothing was pushed.
     NoChanges,
-    /// The seed's cost budget ran out before the checks passed. Nothing was pushed.
+    /// The seed's cost budget ran out (or could not be measured) before the checks passed.
+    /// Nothing was pushed.
     BudgetExhausted,
+    /// The agent was cut off (turn limit, crash) on its last attempt. Nothing was pushed.
+    AgentStopped { reason: String },
 }
 
 #[derive(Debug, Clone)]
@@ -87,112 +90,136 @@ pub fn run_seed(
                 .into(),
         ));
     }
-    let mut log = Vec::new();
-    let mut say = |line: String| log.push(line);
-
+    // Before any clone or agent run: an unsupported repository must not cost anything.
+    if !prs.supports(&seed.repo.url) {
+        return Err(PipelineError::Unsupported(format!(
+            "cannot open pull requests for {}: only github.com repositories are supported",
+            seed.repo.url
+        )));
+    }
     let clone = heartwood_git::ensure_clone(&config.work_root, &seed.repo.url)?;
     let branch = format!("heartwood/{}", seed.id);
     let tree = clone.create_worktree(&config.work_root, &branch, &seed.repo.base_ref)?;
-    say(format!("worktree {} on {branch}", tree.path.display()));
+    let mut log = vec![format!("worktree {} on {branch}", tree.path.display())];
+
+    let result = drive(seed, agent, prs, config, &tree, &mut log);
+    // Always, success or error: the directory and local branch must not outlive the run, or the
+    // same seed id could never be run again. A pushed branch stays on the remote.
+    if let Err(error) = tree.discard() {
+        log.push(format!("could not clean up the worktree: {error}"));
+    }
+    result.map(|mut run| {
+        run.log = log;
+        run
+    })
+}
+
+/// The attempt loop and publishing. Never cleans up: [`run_seed`] does, on every path.
+fn drive(
+    seed: &Seed,
+    agent: &dyn AgentAdapter,
+    prs: &dyn PrOpener,
+    config: &PipelineConfig,
+    tree: &heartwood_git::Worktree,
+    log: &mut Vec<String>,
+) -> Result<SeedRun, PipelineError> {
     agent.prepare(&tree.path)?;
-
-    let mut usage = Usage::default();
-    let mut gate: Option<GateReport> = None;
-    let mut attempts = 0;
+    let mut run = SeedRun {
+        outcome: Outcome::GateFailed,
+        attempts: 0,
+        usage: Usage::default(),
+        gate: None,
+        files: Vec::new(),
+        log: Vec::new(),
+    };
     let mut feedback: Option<String> = None;
+    let mut stopped_early: Option<String> = None;
 
-    while attempts < config.max_attempts.max(1) {
+    while run.attempts < config.max_attempts.max(1) {
         let remaining = seed
             .budget
             .max_cost_usd
-            .map(|max| max - usage.cost_usd.unwrap_or(0.0));
-        if remaining.is_some_and(|r| r <= 0.0) {
-            say("cost budget used up".into());
-            return Ok(finish(
-                seed,
-                &tree,
-                Outcome::BudgetExhausted,
-                attempts,
-                usage,
-                gate,
-                log,
-            ));
+            .map(|max| max - run.usage.cost_usd.unwrap_or(0.0));
+        // A cap that cannot be measured cannot be enforced, so it ends the run rather than
+        // letting every attempt through.
+        let unmeasurable =
+            seed.budget.max_cost_usd.is_some() && run.attempts > 0 && run.usage.cost_usd.is_none();
+        if unmeasurable || remaining.is_some_and(|r| r <= 0.0) {
+            log.push("cost budget used up or not measurable: stopping".into());
+            run.outcome = Outcome::BudgetExhausted;
+            return Ok(run);
         }
-        attempts += 1;
-        let request = RunRequest {
+        run.attempts += 1;
+        let attempt = run.attempts;
+        log.push(format!("attempt {attempt}: running {}", agent.id()));
+        let outcome = agent.run(&RunRequest {
             prompt: build_prompt(seed, feedback.as_deref()),
             workdir: tree.path.clone(),
             model: None,
             max_turns: seed.budget.max_turns,
             max_cost_usd: remaining,
-        };
-        say(format!("attempt {attempts}: running {}", agent.id()));
-        let outcome = agent.run(&request)?;
-        usage.add(&outcome.usage);
-        say(match &outcome.status {
-            RunStatus::Completed => format!("attempt {attempts}: agent finished"),
-            RunStatus::Failed { reason } => format!("attempt {attempts}: agent stopped: {reason}"),
-        });
+        })?;
+        run.usage.add(&outcome.usage);
 
-        if tree.changed_files()?.is_empty() {
-            say("the agent changed nothing".into());
-            return Ok(finish(
-                seed,
-                &tree,
-                Outcome::NoChanges,
-                attempts,
-                usage,
-                gate,
-                log,
+        // An agent that was cut off left partial work. The gate is not asked about it: a weak
+        // check could pass on half a change.
+        if let RunStatus::Failed { reason } = outcome.status {
+            log.push(format!("attempt {attempt}: agent stopped early: {reason}"));
+            feedback = Some(format!(
+                "Your previous attempt stopped before finishing ({reason}). Continue from the current files."
             ));
+            stopped_early = Some(reason);
+            continue;
+        }
+        stopped_early = None;
+        log.push(format!("attempt {attempt}: agent finished"));
+
+        // What the agent changed, before the checks run: the checks may create files of their
+        // own (build output, caches) that must not end up in the commit.
+        let changed = tree.changed_files()?;
+        if changed.is_empty() {
+            log.push("the agent changed nothing".into());
+            run.outcome = Outcome::NoChanges;
+            return Ok(run);
         }
         let report = run_gate(&seed.done_when, &tree.path, config.check_timeout);
         for result in &report.results {
-            say(format!("check {}: {}", result.name, result.outcome));
+            log.push(format!("check {}: {}", result.name, result.outcome));
         }
         let passed = report.passed();
         feedback = (!passed).then(|| describe_failures(&report));
-        gate = Some(report);
+        run.gate = Some(report);
+        run.files = changed;
         if passed {
             break;
         }
     }
 
-    let Some(report) = gate.as_ref().filter(|r| r.passed()) else {
-        say("the checks still fail: nothing was pushed".into());
-        return Ok(finish(
-            seed,
-            &tree,
-            Outcome::GateFailed,
-            attempts,
-            usage,
-            gate,
-            log,
-        ));
+    let Some(report) = run.gate.as_ref().filter(|r| r.passed()) else {
+        if let Some(reason) = stopped_early {
+            run.outcome = Outcome::AgentStopped { reason };
+        } else {
+            log.push("the checks still fail: nothing was pushed".into());
+            run.outcome = Outcome::GateFailed;
+        }
+        return Ok(run);
     };
 
-    let files = tree.changed_files()?;
     let body = with_trailer(
-        &pr_body(seed, report, &usage, attempts, &files),
+        &pr_body(seed, report, &run.usage, run.attempts, &run.files),
         &config.trailer,
     );
-    let url = publish(seed, &tree, body, config, prs, &mut log)?;
+    let url = publish(seed, tree, &run.files, body, config, prs, log)?;
     log.push(format!("opened {url}"));
-    Ok(finish(
-        seed,
-        &tree,
-        Outcome::PrOpened { url },
-        attempts,
-        usage,
-        gate,
-        log,
-    ))
+    run.outcome = Outcome::PrOpened { url };
+    Ok(run)
 }
 
 /// Commits what the gate passed, pushes the branch and opens the pull request.
 fn publish(
     seed: &Seed,
     tree: &heartwood_git::Worktree,
+    files: &[String],
     body: String,
     config: &PipelineConfig,
     prs: &dyn PrOpener,
@@ -202,7 +229,11 @@ fn publish(
         .pr_title
         .clone()
         .unwrap_or_else(|| format!("chore: {}", first_line(&seed.goal)));
-    tree.commit_all(&with_trailer(&title, &config.trailer), &config.author)?;
+    tree.commit_paths(
+        &with_trailer(&title, &config.trailer),
+        &config.author,
+        files,
+    )?;
     tree.push()?;
     log.push(format!("pushed {}", tree.branch));
     let pr = PullRequest {
@@ -215,35 +246,11 @@ fn publish(
     Ok(prs.open(&seed.repo.url, &pr)?)
 }
 
-/// Builds the result and removes the worktree directory (the branch stays in the shared clone).
-fn finish(
-    _seed: &Seed,
-    tree: &heartwood_git::Worktree,
-    outcome: Outcome,
-    attempts: u32,
-    usage: Usage,
-    gate: Option<GateReport>,
-    mut log: Vec<String>,
-) -> SeedRun {
-    let files = tree.changed_files().unwrap_or_default();
-    if let Err(error) = tree.remove() {
-        log.push(format!("could not remove the worktree: {error}"));
-    }
-    SeedRun {
-        outcome,
-        attempts,
-        usage,
-        gate,
-        files,
-        log,
-    }
-}
-
 fn first_line(text: &str) -> String {
     text.lines()
-        .next()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
         .unwrap_or_default()
-        .trim()
         .chars()
         .take(100)
         .collect()
@@ -348,6 +355,7 @@ mod tests {
     struct EditingAgent {
         edit: Edit,
         cost: f64,
+        fail_attempt: Option<u32>,
         calls: Mutex<Vec<RunRequest>>,
     }
 
@@ -356,6 +364,7 @@ mod tests {
             Self {
                 edit: Box::new(edit),
                 cost,
+                fail_attempt: None,
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -383,8 +392,15 @@ mod tests {
             calls.push(request.clone());
             let n = u32::try_from(calls.len()).unwrap();
             (self.edit)(n, &request.workdir);
+            let status = if self.fail_attempt == Some(n) {
+                RunStatus::Failed {
+                    reason: "max turns".into(),
+                }
+            } else {
+                RunStatus::Completed
+            };
             Ok(RunOutcome {
-                status: RunStatus::Completed,
+                status,
                 final_message: "done".into(),
                 usage: Usage {
                     cost_usd: Some(self.cost),
@@ -392,6 +408,21 @@ mod tests {
                 },
                 session_id: None,
             })
+        }
+    }
+
+    struct Silent(EditingAgent);
+    impl AgentAdapter for Silent {
+        fn id(&self) -> &'static str {
+            "silent"
+        }
+        fn detect(&self) -> Result<Detected, AdapterError> {
+            self.0.detect()
+        }
+        fn run(&self, r: &RunRequest) -> Result<RunOutcome, AdapterError> {
+            let mut out = self.0.run(r)?;
+            out.usage.cost_usd = None;
+            Ok(out)
         }
     }
 
@@ -596,6 +627,123 @@ mod tests {
         seed.autonomy = Autonomy::AutoMerge;
         let error = run_seed(&seed, &agent, &prs, &config(&w)).unwrap_err();
         assert!(matches!(error, PipelineError::Unsupported(_)));
+    }
+
+    #[test]
+    fn an_agent_cut_off_mid_run_is_never_pushed_even_if_a_weak_check_passes() {
+        let w = world("cutoff");
+        let mut agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "half").unwrap();
+        });
+        agent.fail_attempt = Some(1);
+        let prs = FakePrOpener::default();
+        let mut cfg = config(&w);
+        cfg.max_attempts = 1;
+        let run = run_seed(
+            &seed_for(&w, "c1", &["test", "-f", "done.txt"]),
+            &agent,
+            &prs,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            run.outcome,
+            Outcome::AgentStopped {
+                reason: "max turns".into()
+            }
+        );
+        assert!(run.gate.is_none());
+        assert!(!pushed(&w, "heartwood/c1"));
+    }
+
+    #[test]
+    fn an_unsupported_repository_costs_nothing() {
+        struct Never;
+        impl PrOpener for Never {
+            fn supports(&self, _: &str) -> bool {
+                false
+            }
+            fn open(&self, _: &str, _: &PullRequest) -> Result<String, crate::pr::PrError> {
+                unreachable!()
+            }
+        }
+        let w = world("unsupported");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let error =
+            run_seed(&seed_for(&w, "u1", &["true"]), &agent, &Never, &config(&w)).unwrap_err();
+        assert!(matches!(error, PipelineError::Unsupported(_)));
+        assert!(agent.prompts().is_empty());
+        assert!(!w.root.join("home").exists());
+    }
+
+    #[test]
+    fn after_an_error_the_same_seed_can_run_again() {
+        let w = world("rerun");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        *prs.fail_with.lock().unwrap() = Some("boom".into());
+        let seed = seed_for(&w, "again", &["test", "-f", "done.txt"]);
+        assert!(run_seed(&seed, &agent, &prs, &config(&w)).is_err());
+        *prs.fail_with.lock().unwrap() = None;
+        // The first run pushed the branch before the PR step failed; a person decides what to
+        // do with it, so the retry uses a new branch name.
+        let mut again = seed.clone();
+        again.id = "again2".into();
+        let run = run_seed(&again, &agent, &prs, &config(&w)).unwrap();
+        assert!(matches!(run.outcome, Outcome::PrOpened { .. }));
+        // And a leftover worktree or local branch from the failed run did not block a rerun of
+        // the same id on a clean outcome:
+        let clone = heartwood_git::ensure_clone(&config(&w).work_root, &seed.repo.url).unwrap();
+        assert!(
+            clone
+                .create_worktree(&config(&w).work_root, "heartwood/again", "main")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn files_the_checks_create_are_not_committed() {
+        let w = world("artifacts");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let seed = seed_for(
+            &w,
+            "art1",
+            &[
+                "sh",
+                "-c",
+                "test -f done.txt && echo junk > build-output.bin",
+            ],
+        );
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert!(
+            matches!(run.outcome, Outcome::PrOpened { .. }),
+            "{:?}",
+            run.log
+        );
+        let files = git(
+            &w.origin,
+            &["show", "--name-only", "--format=", "heartwood/art1"],
+        );
+        assert_eq!(files, "done.txt");
+        assert_eq!(run.files, vec!["done.txt".to_string()]);
+    }
+
+    #[test]
+    fn a_cost_cap_with_unreported_cost_stops_after_one_attempt() {
+        let w = world("nocost");
+        let agent = Silent(EditingAgent::new(0.1, |n, dir| {
+            std::fs::write(dir.join(format!("w{n}.txt")), "x").unwrap();
+        }));
+        let mut seed = seed_for(&w, "nc1", &["test", "-f", "done.txt"]);
+        seed.budget.max_cost_usd = Some(1.0);
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert_eq!(run.outcome, Outcome::BudgetExhausted);
+        assert_eq!(run.attempts, 1);
     }
 
     #[test]

@@ -387,6 +387,50 @@ impl Worktree {
         self.head().map(Some)
     }
 
+    /// Commits exactly `paths` (what the checks saw and passed), and nothing else: files the
+    /// checks themselves created (build output, caches) or anything the agent staged outside
+    /// that set stay out of the commit. Paths are literal, never patterns.
+    pub fn commit_paths(
+        &self,
+        message: &str,
+        author: &Author,
+        paths: &[String],
+    ) -> Result<Option<String>, GitError> {
+        self.verify_branch()?;
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let mut add = vec!["--literal-pathspecs", "add", "--all", "--"];
+        add.extend(paths.iter().map(String::as_str));
+        self.git(&add)?;
+        let name = format!("user.name={}", author.name);
+        let email = format!("user.email={}", author.email);
+        let mut commit = vec![
+            "--literal-pathspecs",
+            "-c",
+            &name,
+            "-c",
+            &email,
+            "commit",
+            "--no-verify",
+            "--no-gpg-sign",
+            "-m",
+            message,
+            "--",
+        ];
+        commit.extend(paths.iter().map(String::as_str));
+        self.git(&commit)?;
+        self.head().map(Some)
+    }
+
+    /// Removes the working directory and the local branch. What was pushed stays on `origin`.
+    /// Leaving either behind would make the next run of the same seed id refuse to start.
+    pub fn discard(&self) -> Result<(), GitError> {
+        let removed = self.remove();
+        let deleted = git(&self.clone, &["branch", "-D", "--", &self.branch]).map(|_| ());
+        removed.and(deleted)
+    }
+
     pub fn head(&self) -> Result<String, GitError> {
         self.git(&["rev-parse", "HEAD"])
     }
@@ -785,6 +829,40 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn commit_paths_commits_only_the_named_files_and_treats_them_literally() {
+        let f = setup("paths");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/cp1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("wanted.txt"), "w").unwrap();
+        std::fs::write(tree.path.join("artifact.log"), "junk").unwrap();
+        std::fs::write(tree.path.join("*.txt"), "star").unwrap();
+        git(&tree.path, &["add", "artifact.log"]).unwrap();
+        let paths = vec!["wanted.txt".to_string(), "*.txt".to_string()];
+        tree.commit_paths("feat: x", &Author::default(), &paths)
+            .unwrap()
+            .unwrap();
+        let committed = git(&tree.path, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
+        let mut names: Vec<_> = committed.lines().collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["*.txt", "wanted.txt"]);
+    }
+
+    #[test]
+    fn discard_frees_the_seed_id_for_another_run() {
+        let f = setup("discard");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/di1", "main")
+            .unwrap();
+        tree.discard().unwrap();
+        clone
+            .create_worktree(&f.root, "heartwood/di1", "main")
+            .unwrap();
     }
 
     #[test]
