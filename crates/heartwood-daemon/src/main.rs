@@ -33,7 +33,7 @@ fn main() -> ExitCode {
         [command, path, work_root] if command == "run" => run(path, work_root),
         _ => {
             eprintln!(
-                "usage: heartwood check-seed <seed.json>\n       heartwood gate <seed.json> <workdir>"
+                "usage: heartwood check-seed <seed.json>\n       heartwood gate <seed.json> <workdir>\n       heartwood run <seed.json> <work-root>   (reads $HEARTWOOD_TRAILER)"
             );
             ExitCode::from(2)
         }

@@ -65,6 +65,11 @@ pub enum Outcome {
     BudgetExhausted,
     /// The agent was cut off (turn limit, crash) on its last attempt. Nothing was pushed.
     AgentStopped { reason: String },
+    /// The branch was pushed but the pull request could not be opened. Open it from `branch`:
+    /// the work is done and checked.
+    PrFailed { branch: String, message: String },
+    /// Something failed after the run started. Usage and log up to that point are kept.
+    Errored { message: String },
 }
 
 #[derive(Debug, Clone)]
@@ -102,16 +107,29 @@ pub fn run_seed(
     let tree = clone.create_worktree(&config.work_root, &branch, &seed.repo.base_ref)?;
     let mut log = vec![format!("worktree {} on {branch}", tree.path.display())];
 
-    let result = drive(seed, agent, prs, config, &tree, &mut log);
-    // Always, success or error: the directory and local branch must not outlive the run, or the
-    // same seed id could never be run again. A pushed branch stays on the remote.
+    let mut run = SeedRun {
+        outcome: Outcome::GateFailed,
+        attempts: 0,
+        usage: Usage::default(),
+        gate: None,
+        files: Vec::new(),
+        log: Vec::new(),
+    };
+    // An error after the agent started must not lose what was spent or what happened, so it
+    // becomes an outcome of a run that still carries its usage and log.
+    if let Err(error) = drive(seed, agent, prs, config, &tree, &mut run, &mut log) {
+        log.push(format!("error: {error}"));
+        run.outcome = Outcome::Errored {
+            message: error.to_string(),
+        };
+    }
+    // Always, success or error: the directory and local branch must not outlive the run. A
+    // pushed branch stays on the remote.
     if let Err(error) = tree.discard() {
         log.push(format!("could not clean up the worktree: {error}"));
     }
-    result.map(|mut run| {
-        run.log = log;
-        run
-    })
+    run.log = log;
+    Ok(run)
 }
 
 /// The attempt loop and publishing. Never cleans up: [`run_seed`] does, on every path.
@@ -121,17 +139,10 @@ fn drive(
     prs: &dyn PrOpener,
     config: &PipelineConfig,
     tree: &heartwood_git::Worktree,
+    run: &mut SeedRun,
     log: &mut Vec<String>,
-) -> Result<SeedRun, PipelineError> {
+) -> Result<(), PipelineError> {
     agent.prepare(&tree.path)?;
-    let mut run = SeedRun {
-        outcome: Outcome::GateFailed,
-        attempts: 0,
-        usage: Usage::default(),
-        gate: None,
-        files: Vec::new(),
-        log: Vec::new(),
-    };
     let mut feedback: Option<String> = None;
     let mut stopped_early: Option<String> = None;
 
@@ -147,7 +158,7 @@ fn drive(
         if unmeasurable || remaining.is_some_and(|r| r <= 0.0) {
             log.push("cost budget used up or not measurable: stopping".into());
             run.outcome = Outcome::BudgetExhausted;
-            return Ok(run);
+            return Ok(());
         }
         run.attempts += 1;
         let attempt = run.attempts;
@@ -180,7 +191,7 @@ fn drive(
         if changed.is_empty() {
             log.push("the agent changed nothing".into());
             run.outcome = Outcome::NoChanges;
-            return Ok(run);
+            return Ok(());
         }
         let report = run_gate(&seed.done_when, &tree.path, config.check_timeout);
         for result in &report.results {
@@ -195,45 +206,49 @@ fn drive(
         }
     }
 
-    let Some(report) = run.gate.as_ref().filter(|r| r.passed()) else {
+    if !run.gate.as_ref().is_some_and(GateReport::passed) {
         if let Some(reason) = stopped_early {
             run.outcome = Outcome::AgentStopped { reason };
         } else {
             log.push("the checks still fail: nothing was pushed".into());
             run.outcome = Outcome::GateFailed;
         }
-        return Ok(run);
-    };
+        return Ok(());
+    }
 
-    let body = with_trailer(
-        &pr_body(seed, report, &run.usage, run.attempts, &run.files),
-        &config.trailer,
-    );
-    let url = publish(seed, tree, &run.files, body, config, prs, log)?;
-    log.push(format!("opened {url}"));
-    run.outcome = Outcome::PrOpened { url };
-    Ok(run)
+    publish(seed, tree, run, config, prs, log)
 }
 
 /// Commits what the gate passed, pushes the branch and opens the pull request.
 fn publish(
     seed: &Seed,
     tree: &heartwood_git::Worktree,
-    files: &[String],
-    body: String,
+    run: &mut SeedRun,
     config: &PipelineConfig,
     prs: &dyn PrOpener,
     log: &mut Vec<String>,
-) -> Result<String, PipelineError> {
+) -> Result<(), PipelineError> {
+    let Some(report) = run.gate.as_ref() else {
+        return Ok(());
+    };
+    let body = with_trailer(
+        &pr_body(seed, report, &run.usage, run.attempts, &run.files),
+        &config.trailer,
+    );
     let title = seed
         .pr_title
         .clone()
         .unwrap_or_else(|| format!("chore: {}", first_line(&seed.goal)));
-    tree.commit_paths(
+    let committed = tree.commit_paths(
         &with_trailer(&title, &config.trailer),
         &config.author,
-        files,
+        &run.files,
     )?;
+    if committed.is_none() {
+        log.push("nothing to commit".into());
+        run.outcome = Outcome::NoChanges;
+        return Ok(());
+    }
     tree.push()?;
     log.push(format!("pushed {}", tree.branch));
     let pr = PullRequest {
@@ -243,7 +258,22 @@ fn publish(
         base: seed.repo.base_ref.clone(),
         draft: seed.autonomy == Autonomy::Draft,
     };
-    Ok(prs.open(&seed.repo.url, &pr)?)
+    // The branch is already published. A failure here is reported as such, with the branch
+    // name, so the PR can be opened without paying for the agent again.
+    match prs.open(&seed.repo.url, &pr) {
+        Ok(url) => {
+            log.push(format!("opened {url}"));
+            run.outcome = Outcome::PrOpened { url };
+        }
+        Err(error) => {
+            log.push(format!("pull request failed: {error}"));
+            run.outcome = Outcome::PrFailed {
+                branch: tree.branch.clone(),
+                message: error.to_string(),
+            };
+        }
+    }
+    Ok(())
 }
 
 fn first_line(text: &str) -> String {
@@ -308,7 +338,8 @@ fn pr_body(
     attempts: u32,
     files: &[String],
 ) -> String {
-    let mut body = format!("## Goal\n\n{}\n\n## Checks\n\n", seed.goal.trim());
+    let goal: String = seed.goal.trim().chars().take(4000).collect();
+    let mut body = format!("## Goal\n\n{goal}\n\n## Checks\n\n");
     for result in &report.results {
         let mark = if result.outcome == CheckOutcome::Passed {
             "pass"
@@ -423,6 +454,21 @@ mod tests {
             let mut out = self.0.run(r)?;
             out.usage.cost_usd = None;
             Ok(out)
+        }
+    }
+
+    struct Crashing;
+    impl AgentAdapter for Crashing {
+        fn id(&self) -> &'static str {
+            "crashing"
+        }
+        fn detect(&self) -> Result<Detected, AdapterError> {
+            Ok(Detected {
+                version: "t".into(),
+            })
+        }
+        fn run(&self, _: &RunRequest) -> Result<RunOutcome, AdapterError> {
+            Err(AdapterError::Parse("boom".into()))
         }
     }
 
@@ -677,29 +723,53 @@ mod tests {
     }
 
     #[test]
-    fn after_an_error_the_same_seed_can_run_again() {
-        let w = world("rerun");
+    fn a_failed_pr_open_keeps_the_pushed_branch_and_the_cost_and_blocks_a_blind_rerun() {
+        let w = world("pr-fail");
         let agent = EditingAgent::new(0.1, |_, dir| {
             std::fs::write(dir.join("done.txt"), "x").unwrap();
         });
         let prs = FakePrOpener::default();
         *prs.fail_with.lock().unwrap() = Some("boom".into());
         let seed = seed_for(&w, "again", &["test", "-f", "done.txt"]);
-        assert!(run_seed(&seed, &agent, &prs, &config(&w)).is_err());
-        *prs.fail_with.lock().unwrap() = None;
-        // The first run pushed the branch before the PR step failed; a person decides what to
-        // do with it, so the retry uses a new branch name.
-        let mut again = seed.clone();
-        again.id = "again2".into();
-        let run = run_seed(&again, &agent, &prs, &config(&w)).unwrap();
-        assert!(matches!(run.outcome, Outcome::PrOpened { .. }));
-        // And a leftover worktree or local branch from the failed run did not block a rerun of
-        // the same id on a clean outcome:
-        let clone = heartwood_git::ensure_clone(&config(&w).work_root, &seed.repo.url).unwrap();
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert_eq!(
+            run.outcome,
+            Outcome::PrFailed {
+                branch: "heartwood/again".into(),
+                message: "gh failed (scripted): boom".into()
+            }
+        );
+        assert_eq!(run.usage.cost_usd, Some(0.1));
+        assert!(pushed(&w, "heartwood/again"));
+        // Re-running the same id would redo the paid work and fail at the push: it is refused
+        // before the agent runs.
+        let calls = agent.prompts().len();
+        let error = run_seed(&seed, &agent, &prs, &config(&w)).unwrap_err();
         assert!(
-            clone
-                .create_worktree(&config(&w).work_root, "heartwood/again", "main")
-                .is_ok()
+            error.to_string().contains("already exists on origin"),
+            "{error}"
+        );
+        assert_eq!(agent.prompts().len(), calls);
+    }
+
+    #[test]
+    fn an_error_mid_run_keeps_the_usage_and_log_and_cleans_up() {
+        let w = world("midrun");
+        let prs = FakePrOpener::default();
+        let seed = seed_for(&w, "crash1", &["true"]);
+        let run = run_seed(&seed, &Crashing, &prs, &config(&w)).unwrap();
+        assert!(matches!(run.outcome, Outcome::Errored { .. }));
+        assert!(run.log.iter().any(|l| l.contains("boom")));
+        // The same id can run again: nothing was left behind.
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let seed2 = seed_for(&w, "crash1", &["test", "-f", "done.txt"]);
+        let run2 = run_seed(&seed2, &agent, &prs, &config(&w)).unwrap();
+        assert!(
+            matches!(run2.outcome, Outcome::PrOpened { .. }),
+            "{:?}",
+            run2.log
         );
     }
 
@@ -744,23 +814,5 @@ mod tests {
         let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
         assert_eq!(run.outcome, Outcome::BudgetExhausted);
         assert_eq!(run.attempts, 1);
-    }
-
-    #[test]
-    fn a_failed_pr_open_is_an_error_after_the_push_not_a_silent_success() {
-        let w = world("pr-fail");
-        let agent = EditingAgent::new(0.1, |_, dir| {
-            std::fs::write(dir.join("done.txt"), "x").unwrap();
-        });
-        let prs = FakePrOpener::default();
-        *prs.fail_with.lock().unwrap() = Some("boom".into());
-        let error = run_seed(
-            &seed_for(&w, "e1", &["test", "-f", "done.txt"]),
-            &agent,
-            &prs,
-            &config(&w),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("boom"), "{error}");
     }
 }

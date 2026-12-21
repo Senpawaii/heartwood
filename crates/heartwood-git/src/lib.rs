@@ -240,6 +240,21 @@ impl SharedClone {
             ],
         )
         .is_ok();
+        let on_origin = git(
+            &self.path,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/remotes/origin/{branch}"),
+            ],
+        )
+        .is_ok();
+        if on_origin {
+            return Err(GitError::Invalid(format!(
+                "branch {branch} already exists on origin: an earlier run published it. Open its pull request, or delete it (git push origin --delete) or pick a new seed id"
+            )));
+        }
         if exists {
             return Err(GitError::Invalid(format!(
                 "branch {branch} already exists in {}: delete it (git branch -D) or pick a new seed id",
@@ -403,6 +418,19 @@ impl Worktree {
         let mut add = vec!["--literal-pathspecs", "add", "--all", "--"];
         add.extend(paths.iter().map(String::as_str));
         self.git(&add)?;
+        let mut staged = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--name-only",
+            "--",
+        ];
+        staged.extend(paths.iter().map(String::as_str));
+        if self.git(&staged)?.is_empty() {
+            // Nothing new to record: the agent may have committed the same work itself.
+            let head = self.head()?;
+            return Ok((head != self.start).then_some(head));
+        }
         let name = format!("user.name={}", author.name);
         let email = format!("user.email={}", author.email);
         let mut commit = vec![
@@ -863,6 +891,57 @@ mod tests {
         clone
             .create_worktree(&f.root, "heartwood/di1", "main")
             .unwrap();
+    }
+
+    #[test]
+    fn a_branch_already_published_to_origin_is_refused_before_any_work() {
+        let f = setup("onorigin");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/o1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("x.txt"), "x").unwrap();
+        tree.commit_all("feat: x", &Author::default()).unwrap();
+        tree.push().unwrap();
+        tree.discard().unwrap();
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let error = clone
+            .create_worktree(&f.root, "heartwood/o1", "main")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("already exists on origin"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn commit_paths_with_work_the_agent_already_committed_is_not_an_error() {
+        let f = setup("selfcommit2");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/sc2", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("x.txt"), "x").unwrap();
+        git(&tree.path, &["add", "."]).unwrap();
+        git(
+            &tree.path,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@a",
+                "commit",
+                "-q",
+                "-m",
+                "mine",
+            ],
+        )
+        .unwrap();
+        let head = tree.head().unwrap();
+        let got = tree
+            .commit_paths("m", &Author::default(), &["x.txt".to_string()])
+            .unwrap();
+        assert_eq!(got, Some(head));
     }
 
     #[test]
