@@ -28,7 +28,9 @@ pub enum Autonomy {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
+    /// Across all attempts of the seed.
     pub max_cost_usd: Option<f64>,
+    /// For each agent run: a seed with several attempts can use this many turns on each.
     pub max_turns: Option<u32>,
 }
 

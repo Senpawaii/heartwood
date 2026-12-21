@@ -105,6 +105,12 @@ fn run(path: &str, work_root: &str) -> ExitCode {
                     println!("pull request: {url}");
                     ExitCode::SUCCESS
                 }
+                Outcome::PrFailed { branch, message } => {
+                    println!(
+                        "the work is done and checked, and branch {branch} is pushed, but the pull request could not be opened ({message}). Open it from that branch; do not re-run this seed."
+                    );
+                    ExitCode::FAILURE
+                }
                 other => {
                     println!("no pull request: {other:?}");
                     ExitCode::FAILURE

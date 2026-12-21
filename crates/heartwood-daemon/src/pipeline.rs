@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use heartwood_adapter::{AdapterError, AgentAdapter, RunRequest, RunStatus};
 use heartwood_core::{Autonomy, Seed, Usage};
-use heartwood_gate::{CheckOutcome, GateReport, run_gate};
+use heartwood_gate::{CheckOutcome, CheckResult, GateReport, run_gate};
 use heartwood_git::{Author, GitError};
 use thiserror::Error;
 
@@ -193,7 +193,23 @@ fn drive(
             run.outcome = Outcome::NoChanges;
             return Ok(());
         }
-        let report = run_gate(&seed.done_when, &tree.path, config.check_timeout);
+        let before = tree.fingerprint(&changed)?;
+        let mut report = run_gate(&seed.done_when, &tree.path, config.check_timeout);
+        // What the checks left behind goes now, so it can neither be committed nor carry into
+        // the next attempt; and if they rewrote the agent's files, what was verified is not what
+        // would be committed, so that is a failure, not a pass.
+        let rewritten = tree.fingerprint(&changed)? != before;
+        tree.restore_outside(&changed)?;
+        if rewritten {
+            report.results.push(CheckResult {
+                name: "checks leave the agent's files alone".into(),
+                outcome: CheckOutcome::Failed {
+                    reason: "a check rewrote files the agent changed (a formatter, codegen or lockfile update?): make the change so the check has nothing to rewrite".into(),
+                },
+                duration_ms: 0,
+                output_tail: String::new(),
+            });
+        }
         for result in &report.results {
             log.push(format!("check {}: {}", result.name, result.outcome));
         }
@@ -801,6 +817,48 @@ mod tests {
         );
         assert_eq!(files, "done.txt");
         assert_eq!(run.files, vec!["done.txt".to_string()]);
+    }
+
+    #[test]
+    fn leftovers_from_a_failed_attempts_checks_do_not_reach_the_commit_after_a_retry() {
+        let w = world("retry-junk");
+        let agent = EditingAgent::new(0.1, |n, dir| {
+            let name = if n == 1 { "wrong.txt" } else { "done.txt" };
+            std::fs::write(dir.join(name), "x").unwrap();
+        });
+        // Every run of the check writes junk; it passes only once done.txt exists.
+        let seed = seed_for(
+            &w,
+            "rj1",
+            &["sh", "-c", "echo junk > leftover.bin; test -f done.txt"],
+        );
+        let prs = FakePrOpener::default();
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert!(
+            matches!(run.outcome, Outcome::PrOpened { .. }),
+            "{:?}",
+            run.log
+        );
+        assert_eq!(run.attempts, 2);
+        let files = git(
+            &w.origin,
+            &["show", "--name-only", "--format=", "heartwood/rj1"],
+        );
+        assert!(!files.contains("leftover.bin"), "{files}");
+    }
+
+    #[test]
+    fn a_check_that_rewrites_the_agents_files_fails_instead_of_passing_unseen_content() {
+        let w = world("rewrite");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "unformatted").unwrap();
+        });
+        let seed = seed_for(&w, "rw1", &["sh", "-c", "echo formatted > done.txt"]);
+        let prs = FakePrOpener::default();
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert_eq!(run.outcome, Outcome::GateFailed, "{:?}", run.log);
+        assert!(!pushed(&w, "heartwood/rw1"));
+        assert!(agent.prompts()[1].contains("rewrote files"));
     }
 
     #[test]

@@ -402,6 +402,60 @@ impl Worktree {
         self.head().map(Some)
     }
 
+    /// A fingerprint of the content of `paths`, to tell whether something rewrote them between
+    /// two moments (for example a check that runs a formatter over the agent's files).
+    pub fn fingerprint(&self, paths: &[String]) -> Result<String, GitError> {
+        let (present, missing): (Vec<&String>, Vec<&String>) =
+            paths.iter().partition(|p| self.path.join(p).is_file());
+        let mut args = vec!["hash-object", "--"];
+        args.extend(present.iter().map(|p| p.as_str()));
+        let hashes = if present.is_empty() {
+            String::new()
+        } else {
+            self.git(&args)?
+        };
+        Ok(format!("{present:?}\n{hashes}\n{missing:?}"))
+    }
+
+    /// Undoes everything outside `keep`: files that appeared (build output, caches) are deleted
+    /// and files that were modified go back to their starting content. Run after the checks, so
+    /// what they leave behind can neither be committed nor leak into the next attempt.
+    pub fn restore_outside(&self, keep: &[String]) -> Result<(), GitError> {
+        let keep: std::collections::HashSet<&str> = keep.iter().map(String::as_str).collect();
+        let untracked = self.git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+        for name in untracked
+            .split('\0')
+            .filter(|n| !n.is_empty() && !keep.contains(n))
+        {
+            let path = self.path.join(name);
+            // Not following links: a symlink is removed itself, never what it points at.
+            let removed = match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+                Ok(_) => std::fs::remove_file(&path),
+                Err(_) => Ok(()),
+            };
+            removed.map_err(GitError::Spawn)?;
+        }
+        let modified = self.git(&[
+            "diff",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            &self.start,
+            "--",
+        ])?;
+        let stale: Vec<&str> = modified
+            .split('\0')
+            .filter(|n| !n.is_empty() && !keep.contains(n))
+            .collect();
+        if !stale.is_empty() {
+            let mut args = vec!["--literal-pathspecs", "checkout", self.start.as_str(), "--"];
+            args.extend(stale);
+            self.git(&args)?;
+        }
+        Ok(())
+    }
+
     /// Commits exactly `paths` (what the checks saw and passed), and nothing else: files the
     /// checks themselves created (build output, caches) or anything the agent staged outside
     /// that set stay out of the commit. Paths are literal, never patterns.
@@ -412,6 +466,26 @@ impl Worktree {
         paths: &[String],
     ) -> Result<Option<String>, GitError> {
         self.verify_branch()?;
+        // A listed file that is gone and was never in the starting commit cannot be recorded
+        // (a check may have consumed it); a listed file that is gone but was tracked is a
+        // deletion and is recorded.
+        let mut keep = Vec::new();
+        for path in paths {
+            let known = !self
+                .git(&[
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "--name-only",
+                    &self.start,
+                    "--",
+                    path,
+                ])?
+                .is_empty();
+            if self.path.join(path).symlink_metadata().is_ok() || known {
+                keep.push(path.clone());
+            }
+        }
+        let paths = &keep[..];
         if paths.is_empty() {
             return Ok(None);
         }
@@ -942,6 +1016,69 @@ mod tests {
             .commit_paths("m", &Author::default(), &["x.txt".to_string()])
             .unwrap();
         assert_eq!(got, Some(head));
+    }
+
+    #[test]
+    fn restore_outside_removes_what_checks_left_and_reverts_what_they_rewrote() {
+        let f = setup("restore");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/rs1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("mine.txt"), "m").unwrap();
+        let keep = vec!["mine.txt".to_string()];
+        std::fs::write(tree.path.join("junk.bin"), "j").unwrap();
+        std::fs::create_dir_all(tree.path.join("target/x")).unwrap();
+        std::fs::write(tree.path.join("target/x/o"), "o").unwrap();
+        std::fs::write(tree.path.join("a.txt"), "reformatted\n").unwrap();
+        tree.restore_outside(&keep).unwrap();
+        assert_eq!(tree.changed_files().unwrap(), keep);
+        assert_eq!(
+            std::fs::read_to_string(tree.path.join("a.txt")).unwrap(),
+            "one\n"
+        );
+    }
+
+    #[test]
+    fn fingerprint_changes_when_a_listed_file_is_rewritten() {
+        let f = setup("fp");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/fp1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("m.txt"), "1").unwrap();
+        let paths = vec!["m.txt".to_string(), "gone.txt".to_string()];
+        let before = tree.fingerprint(&paths).unwrap();
+        assert_eq!(before, tree.fingerprint(&paths).unwrap());
+        std::fs::write(tree.path.join("m.txt"), "2").unwrap();
+        assert_ne!(before, tree.fingerprint(&paths).unwrap());
+    }
+
+    #[test]
+    fn commit_paths_skips_a_listed_file_that_a_check_consumed() {
+        let f = setup("consumed");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/cs1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("keep.txt"), "k").unwrap();
+        let paths = vec!["keep.txt".to_string(), "consumed.txt".to_string()];
+        assert!(
+            tree.commit_paths("m", &Author::default(), &paths)
+                .unwrap()
+                .is_some()
+        );
+        let tree2 = clone
+            .create_worktree(&f.root, "heartwood/cs2", "main")
+            .unwrap();
+        std::fs::remove_file(tree2.path.join("a.txt")).unwrap();
+        tree2
+            .commit_paths("m", &Author::default(), &["a.txt".to_string()])
+            .unwrap();
+        assert_eq!(
+            git(&tree2.path, &["show", "--name-status", "--format=", "HEAD"]).unwrap(),
+            "D\ta.txt"
+        );
     }
 
     #[test]
