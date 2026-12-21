@@ -1,0 +1,968 @@
+//! One seed, one branch, one pull request.
+//!
+//! clone -> worktree -> agent -> gate -> (feed what failed back to the agent for another attempt) -> commit -> push -> PR.
+//! The gate is the only thing that decides "done": nothing is pushed unless every `done_when`
+//! check passed on the exact files that get committed.
+
+use std::fmt::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use heartwood_adapter::{AdapterError, AgentAdapter, RunRequest, RunStatus};
+use heartwood_core::{Autonomy, Seed, Usage};
+use heartwood_gate::{CheckOutcome, CheckResult, GateReport, run_gate};
+use heartwood_git::{Author, GitError};
+use thiserror::Error;
+
+use crate::pr::{PrError, PrOpener, PullRequest};
+
+#[derive(Debug, Clone)]
+pub struct PipelineConfig {
+    /// Holds the shared clones and the per-seed worktrees.
+    pub work_root: PathBuf,
+    pub check_timeout: Duration,
+    /// Agent runs per seed: the first, plus retries that show it what the gate reported.
+    pub max_attempts: u32,
+    /// Lines added after the commit message and PR body (for example attribution).
+    pub trailer: String,
+    pub author: Author,
+}
+
+impl PipelineConfig {
+    pub fn new(work_root: PathBuf) -> Self {
+        Self {
+            work_root,
+            check_timeout: Duration::from_secs(15 * 60),
+            max_attempts: 2,
+            trailer: String::new(),
+            author: Author::default(),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum PipelineError {
+    #[error("git: {0}")]
+    Git(#[from] GitError),
+    #[error("agent: {0}")]
+    Agent(#[from] AdapterError),
+    #[error("pull request: {0}")]
+    Pr(#[from] PrError),
+    #[error("{0}")]
+    Unsupported(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// Every check passed; the branch was pushed and a PR opened.
+    PrOpened { url: String },
+    /// The checks still failed after every attempt. Nothing was pushed.
+    GateFailed,
+    /// The agent changed nothing. Nothing was pushed.
+    NoChanges,
+    /// The seed's cost budget ran out (or could not be measured) before the checks passed.
+    /// Nothing was pushed.
+    BudgetExhausted,
+    /// The agent was cut off (turn limit, crash) on its last attempt. Nothing was pushed.
+    AgentStopped { reason: String },
+    /// The branch was pushed but the pull request could not be opened. Open it from `branch`:
+    /// the work is done and checked.
+    PrFailed { branch: String, message: String },
+    /// The work was committed but the push failed. The commit is kept on the local branch of the
+    /// shared clone; nothing else was lost, and re-running the agent is not needed.
+    PushFailed { branch: String, message: String },
+    /// Something failed after the run started. Usage and log up to that point are kept.
+    Errored { message: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct SeedRun {
+    pub outcome: Outcome,
+    pub attempts: u32,
+    pub usage: Usage,
+    /// The last gate report, if the gate ran.
+    pub gate: Option<GateReport>,
+    pub files: Vec<String>,
+    pub log: Vec<String>,
+}
+
+pub fn run_seed(
+    seed: &Seed,
+    agent: &dyn AgentAdapter,
+    prs: &dyn PrOpener,
+    config: &PipelineConfig,
+) -> Result<SeedRun, PipelineError> {
+    if seed.autonomy == Autonomy::AutoMerge {
+        return Err(PipelineError::Unsupported(
+            "autonomy auto-merge is not built yet: use verified-pr (a person merges) or draft"
+                .into(),
+        ));
+    }
+    // Before any clone or agent run: an unsupported repository must not cost anything.
+    if !prs.supports(&seed.repo.url) {
+        return Err(PipelineError::Unsupported(format!(
+            "cannot open pull requests for {}: only github.com repositories are supported",
+            seed.repo.url
+        )));
+    }
+    let clone = heartwood_git::ensure_clone(&config.work_root, &seed.repo.url)?;
+    let branch = format!("heartwood/{}", seed.id);
+    let tree = clone.create_worktree(&config.work_root, &branch, &seed.repo.base_ref)?;
+    let mut log = vec![format!("worktree {} on {branch}", tree.path.display())];
+
+    let mut run = SeedRun {
+        outcome: Outcome::GateFailed,
+        attempts: 0,
+        usage: Usage::default(),
+        gate: None,
+        files: Vec::new(),
+        log: Vec::new(),
+    };
+    // An error after the agent started must not lose what was spent or what happened, so it
+    // becomes an outcome of a run that still carries its usage and log.
+    if let Err(error) = drive(seed, agent, prs, config, &tree, &mut run, &mut log) {
+        log.push(format!("error: {error}"));
+        run.outcome = Outcome::Errored {
+            message: error.to_string(),
+        };
+    }
+    // Always, success or error: the directory and local branch must not outlive the run. A
+    // pushed branch stays on the remote.
+    // The one exception: a commit that could not be pushed lives only on its local branch, so
+    // only the directory goes.
+    let cleaned = if matches!(run.outcome, Outcome::PushFailed { .. }) {
+        tree.remove()
+    } else {
+        tree.discard()
+    };
+    if let Err(error) = cleaned {
+        log.push(format!("could not clean up the worktree: {error}"));
+    }
+    run.log = log;
+    Ok(run)
+}
+
+/// The attempt loop and publishing. Never cleans up: [`run_seed`] does, on every path.
+fn drive(
+    seed: &Seed,
+    agent: &dyn AgentAdapter,
+    prs: &dyn PrOpener,
+    config: &PipelineConfig,
+    tree: &heartwood_git::Worktree,
+    run: &mut SeedRun,
+    log: &mut Vec<String>,
+) -> Result<(), PipelineError> {
+    agent.prepare(&tree.path)?;
+    let mut feedback: Option<String> = None;
+    let mut stopped_early: Option<String> = None;
+    // Once any attempt reports no cost the running total is a lower bound, not a total.
+    let mut cost_unreported = false;
+
+    while run.attempts < config.max_attempts.max(1) {
+        let remaining = seed
+            .budget
+            .max_cost_usd
+            .map(|max| max - run.usage.cost_usd.unwrap_or(0.0));
+        // A cap that cannot be measured cannot be enforced, so it ends the run rather than
+        // letting every attempt through.
+        let unmeasurable = seed.budget.max_cost_usd.is_some() && cost_unreported;
+        if unmeasurable || remaining.is_some_and(|r| r <= 0.0) {
+            log.push("cost budget used up or not measurable: stopping".into());
+            run.outcome = Outcome::BudgetExhausted;
+            return Ok(());
+        }
+        run.attempts += 1;
+        let attempt = run.attempts;
+        log.push(format!("attempt {attempt}: running {}", agent.id()));
+        let outcome = agent.run(&RunRequest {
+            prompt: build_prompt(seed, feedback.as_deref()),
+            workdir: tree.path.clone(),
+            model: None,
+            max_turns: seed.budget.max_turns,
+            max_cost_usd: remaining,
+        })?;
+        run.usage.add(&outcome.usage);
+        cost_unreported |= outcome.usage.cost_usd.is_none();
+        // Right away, so an agent that left its branch or rewrote history fails the run now
+        // instead of after more paid attempts.
+        tree.verify_branch()?;
+
+        // An agent that was cut off left partial work. The gate is not asked about it: a weak
+        // check could pass on half a change.
+        if let RunStatus::Failed { reason } = outcome.status {
+            log.push(format!("attempt {attempt}: agent stopped early: {reason}"));
+            feedback = Some(format!(
+                "Your previous attempt stopped before finishing ({reason}). Continue from the current files."
+            ));
+            stopped_early = Some(reason);
+            continue;
+        }
+        stopped_early = None;
+        log.push(format!("attempt {attempt}: agent finished"));
+
+        // What the agent changed, before the checks run: the checks may create files of their
+        // own (build output, caches) that must not end up in the commit.
+        let changed = tree.changed_files()?;
+        if changed.is_empty() {
+            log.push("the agent changed nothing".into());
+            run.outcome = Outcome::NoChanges;
+            return Ok(());
+        }
+        let before = tree.fingerprint(&changed)?;
+        let mut report = run_gate(&seed.done_when, &tree.path, config.check_timeout);
+        // What the checks left behind goes now, so it can neither be committed nor carry into
+        // the next attempt; and if they rewrote the agent's files, what was verified is not what
+        // would be committed, so that is a failure, not a pass.
+        let rewritten = tree.fingerprint(&changed)? != before;
+        tree.restore_outside(&changed)?;
+        if rewritten {
+            report.results.push(CheckResult {
+                name: "checks leave the agent's files alone".into(),
+                outcome: CheckOutcome::Failed {
+                    reason: "a check rewrote files the agent changed (a formatter, codegen or lockfile update?): make the change so the check has nothing to rewrite".into(),
+                },
+                duration_ms: 0,
+                output_tail: String::new(),
+            });
+        }
+        for result in &report.results {
+            log.push(format!("check {}: {}", result.name, result.outcome));
+        }
+        let passed = report.passed();
+        feedback = (!passed).then(|| describe_failures(&report));
+        run.gate = Some(report);
+        run.files = changed;
+        if passed {
+            break;
+        }
+    }
+
+    if !run.gate.as_ref().is_some_and(GateReport::passed) {
+        if let Some(reason) = stopped_early {
+            run.outcome = Outcome::AgentStopped { reason };
+        } else {
+            log.push("the checks still fail: nothing was pushed".into());
+            run.outcome = Outcome::GateFailed;
+        }
+        return Ok(());
+    }
+
+    publish(seed, tree, run, config, prs, log)
+}
+
+/// Commits what the gate passed, pushes the branch and opens the pull request.
+fn publish(
+    seed: &Seed,
+    tree: &heartwood_git::Worktree,
+    run: &mut SeedRun,
+    config: &PipelineConfig,
+    prs: &dyn PrOpener,
+    log: &mut Vec<String>,
+) -> Result<(), PipelineError> {
+    let Some(report) = run.gate.as_ref() else {
+        return Ok(());
+    };
+    let body = with_trailer(
+        &pr_body(seed, report, &run.usage, run.attempts, &run.files),
+        &config.trailer,
+    );
+    let title = seed
+        .pr_title
+        .clone()
+        .unwrap_or_else(|| format!("chore: {}", first_line(&seed.goal)));
+    let committed = tree.commit_paths(
+        &with_trailer(&title, &config.trailer),
+        &config.author,
+        &run.files,
+    )?;
+    if committed.is_none() {
+        log.push("nothing to commit".into());
+        run.outcome = Outcome::NoChanges;
+        return Ok(());
+    }
+    if let Err(error) = tree.push() {
+        // The commit exists only in the local branch now: keep it (see `run_seed`) and say so.
+        log.push(format!("push failed: {error}"));
+        run.outcome = Outcome::PushFailed {
+            branch: tree.branch.clone(),
+            message: format!("{error}; the commit is in {}", tree.clone_path().display()),
+        };
+        return Ok(());
+    }
+    log.push(format!("pushed {}", tree.branch));
+    let pr = PullRequest {
+        title,
+        body,
+        head: tree.branch.clone(),
+        base: seed.repo.base_ref.clone(),
+        draft: seed.autonomy == Autonomy::Draft,
+    };
+    // The branch is already published. A failure here is reported as such, with the branch
+    // name, so the PR can be opened without paying for the agent again.
+    match prs.open(&seed.repo.url, &pr) {
+        Ok(url) => {
+            log.push(format!("opened {url}"));
+            run.outcome = Outcome::PrOpened { url };
+        }
+        Err(error) => {
+            log.push(format!("pull request failed: {error}"));
+            run.outcome = Outcome::PrFailed {
+                branch: tree.branch.clone(),
+                message: error.to_string(),
+            };
+        }
+    }
+    Ok(())
+}
+
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(100)
+        .collect()
+}
+
+fn with_trailer(text: &str, trailer: &str) -> String {
+    if trailer.trim().is_empty() {
+        text.to_string()
+    } else {
+        format!("{text}\n\n{}", trailer.trim())
+    }
+}
+
+pub fn build_prompt(seed: &Seed, feedback: Option<&str>) -> String {
+    let mut prompt = format!("Goal:\n{}\n", seed.goal.trim());
+    if !seed.constraints.is_empty() {
+        prompt.push_str("\nConstraints:\n");
+        for constraint in &seed.constraints {
+            let _ = writeln!(prompt, "- {constraint}");
+        }
+    }
+    prompt.push_str("\nThe work is finished only when every one of these commands exits 0:\n");
+    for check in &seed.done_when {
+        let _ = writeln!(prompt, "- {}: {}", check.name, check.argv.join(" "));
+    }
+    prompt.push_str(
+        "\nRules: change files only inside the current directory. Do not run git commit, git push or \
+         git checkout: the commit is made for you. Run the commands above yourself when you can and \
+         fix what they report. Keep the change as small as the goal allows.\n",
+    );
+    if let Some(feedback) = feedback {
+        prompt.push_str("\nYour previous attempt did not pass. What the checks reported:\n");
+        prompt.push_str(feedback);
+        prompt.push_str("\nFix this without undoing what already works.\n");
+    }
+    prompt
+}
+
+fn describe_failures(report: &GateReport) -> String {
+    let mut text = String::new();
+    for result in report.failures() {
+        let _ = write!(
+            text,
+            "\n--- {} ({})\n{}\n",
+            result.name, result.outcome, result.output_tail
+        );
+    }
+    text
+}
+
+fn pr_body(
+    seed: &Seed,
+    report: &GateReport,
+    usage: &Usage,
+    attempts: u32,
+    files: &[String],
+) -> String {
+    let goal: String = seed.goal.trim().chars().take(4000).collect();
+    let mut body = format!("## Goal\n\n{goal}\n\n## Checks\n\n");
+    for result in &report.results {
+        let mark = if result.outcome == CheckOutcome::Passed {
+            "pass"
+        } else {
+            "FAIL"
+        };
+        let _ = writeln!(
+            body,
+            "- {mark}: `{}` ({} ms)",
+            result.name, result.duration_ms
+        );
+    }
+    let _ = write!(body, "\n## Changed files ({})\n\n", files.len());
+    for file in files.iter().take(50) {
+        let _ = writeln!(body, "- `{file}`");
+    }
+    let _ = write!(
+        body,
+        "\n## Run\n\nSeed `{}`, {attempts} attempt(s), cost {}.\n",
+        seed.id,
+        usage
+            .cost_usd
+            .map_or("unknown".to_string(), |c| format!("${c:.2}"))
+    );
+    body
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::Mutex;
+
+    use heartwood_adapter::{Detected, RunOutcome};
+    use heartwood_core::{Budget, Check, RepoRef};
+
+    use super::*;
+    use crate::pr::FakePrOpener;
+
+    type Edit = Box<dyn Fn(u32, &Path) + Send + Sync>;
+
+    /// An agent that runs a closure in the worktree, so tests can make it edit files.
+    struct EditingAgent {
+        edit: Edit,
+        cost: f64,
+        fail_attempt: Option<u32>,
+        calls: Mutex<Vec<RunRequest>>,
+    }
+
+    impl EditingAgent {
+        fn new(cost: f64, edit: impl Fn(u32, &Path) + Send + Sync + 'static) -> Self {
+            Self {
+                edit: Box::new(edit),
+                cost,
+                fail_attempt: None,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+        fn prompts(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.prompt.clone())
+                .collect()
+        }
+    }
+
+    impl AgentAdapter for EditingAgent {
+        fn id(&self) -> &'static str {
+            "editing"
+        }
+        fn detect(&self) -> Result<Detected, AdapterError> {
+            Ok(Detected {
+                version: "t".into(),
+            })
+        }
+        fn run(&self, request: &RunRequest) -> Result<heartwood_adapter::RunOutcome, AdapterError> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(request.clone());
+            let n = u32::try_from(calls.len()).unwrap();
+            (self.edit)(n, &request.workdir);
+            let status = if self.fail_attempt == Some(n) {
+                RunStatus::Failed {
+                    reason: "max turns".into(),
+                }
+            } else {
+                RunStatus::Completed
+            };
+            Ok(RunOutcome {
+                status,
+                final_message: "done".into(),
+                usage: Usage {
+                    cost_usd: Some(self.cost),
+                    ..Usage::default()
+                },
+                session_id: None,
+            })
+        }
+    }
+
+    struct Silent(EditingAgent);
+    impl AgentAdapter for Silent {
+        fn id(&self) -> &'static str {
+            "silent"
+        }
+        fn detect(&self) -> Result<Detected, AdapterError> {
+            self.0.detect()
+        }
+        fn run(&self, r: &RunRequest) -> Result<RunOutcome, AdapterError> {
+            let mut out = self.0.run(r)?;
+            out.usage.cost_usd = None;
+            Ok(out)
+        }
+    }
+
+    struct Crashing;
+    impl AgentAdapter for Crashing {
+        fn id(&self) -> &'static str {
+            "crashing"
+        }
+        fn detect(&self) -> Result<Detected, AdapterError> {
+            Ok(Detected {
+                version: "t".into(),
+            })
+        }
+        fn run(&self, _: &RunRequest) -> Result<RunOutcome, AdapterError> {
+            Err(AdapterError::Parse("boom".into()))
+        }
+    }
+
+    /// Reports its cost on the first attempt only, like an adapter that sometimes cannot.
+    struct CostOnce(EditingAgent);
+    impl AgentAdapter for CostOnce {
+        fn id(&self) -> &'static str {
+            "cost-once"
+        }
+        fn detect(&self) -> Result<Detected, AdapterError> {
+            self.0.detect()
+        }
+        fn run(&self, r: &RunRequest) -> Result<RunOutcome, AdapterError> {
+            let mut out = self.0.run(r)?;
+            if self.0.prompts().len() > 1 {
+                out.usage.cost_usd = None;
+            }
+            Ok(out)
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    struct World {
+        root: PathBuf,
+        origin: PathBuf,
+    }
+
+    fn world(name: &str) -> World {
+        let root =
+            std::env::temp_dir().join(format!("heartwood-pipe-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        git(&seed, &["init", "-q", "-b", "main"]);
+        std::fs::write(seed.join("a.txt"), "one\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-q", "-m", "init"]);
+        let origin = root.join("origin.git");
+        git(
+            &root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--",
+                seed.to_str().unwrap(),
+                origin.to_str().unwrap(),
+            ],
+        );
+        World { root, origin }
+    }
+
+    fn seed_for(world: &World, id: &str, check: &[&str]) -> Seed {
+        Seed {
+            id: id.into(),
+            goal: "add done.txt".into(),
+            done_when: vec![Check {
+                name: "has-file".into(),
+                argv: check.iter().map(|s| (*s).to_string()).collect(),
+            }],
+            constraints: vec!["keep it small".into()],
+            repo: RepoRef {
+                url: world.origin.display().to_string(),
+                base_ref: "main".into(),
+            },
+            autonomy: Autonomy::VerifiedPr,
+            budget: Budget::default(),
+            pr_title: Some("docs: add done.txt".into()),
+        }
+    }
+
+    fn config(world: &World) -> PipelineConfig {
+        let mut c = PipelineConfig::new(world.root.join("home"));
+        c.check_timeout = Duration::from_secs(20);
+        c.trailer = "Opened by Heartwood.".into();
+        c
+    }
+
+    fn pushed(world: &World, branch: &str) -> bool {
+        !git(&world.origin, &["branch", "--list", branch]).is_empty()
+    }
+
+    #[test]
+    fn a_passing_gate_pushes_the_branch_and_opens_a_pr() {
+        let w = world("pass");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let run = run_seed(
+            &seed_for(&w, "p1", &["test", "-f", "done.txt"]),
+            &agent,
+            &prs,
+            &config(&w),
+        )
+        .unwrap();
+        assert!(
+            matches!(run.outcome, Outcome::PrOpened { .. }),
+            "{:?}",
+            run.log
+        );
+        assert_eq!(run.attempts, 1);
+        assert_eq!(run.files, vec!["done.txt".to_string()]);
+        assert!(pushed(&w, "heartwood/p1"));
+        let opened = prs.opened.lock().unwrap();
+        let pr = &opened[0].1;
+        assert_eq!(pr.title, "docs: add done.txt");
+        assert_eq!(pr.head, "heartwood/p1");
+        assert_eq!(pr.base, "main");
+        assert!(!pr.draft);
+        assert!(pr.body.contains("pass: `has-file`") && pr.body.contains("Opened by Heartwood."));
+        assert_eq!(
+            git(&w.origin, &["log", "-1", "--format=%s", "heartwood/p1"]),
+            "docs: add done.txt"
+        );
+        assert!(!w.root.join("home/work").join("p1").exists());
+    }
+
+    #[test]
+    fn a_failing_gate_after_every_attempt_pushes_nothing() {
+        let w = world("fail");
+        let agent = EditingAgent::new(0.1, |n, dir| {
+            std::fs::write(dir.join(format!("wrong{n}.txt")), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let run = run_seed(
+            &seed_for(&w, "f1", &["test", "-f", "done.txt"]),
+            &agent,
+            &prs,
+            &config(&w),
+        )
+        .unwrap();
+        assert_eq!(run.outcome, Outcome::GateFailed);
+        assert_eq!(run.attempts, 2);
+        assert!(!pushed(&w, "heartwood/f1"));
+        assert!(prs.opened.lock().unwrap().is_empty());
+        assert!(!run.gate.unwrap().passed());
+    }
+
+    #[test]
+    fn the_retry_shows_the_agent_what_failed_and_can_succeed() {
+        let w = world("retry");
+        let agent = EditingAgent::new(0.1, |n, dir| {
+            if n == 2 {
+                std::fs::write(dir.join("done.txt"), "x").unwrap();
+            } else {
+                std::fs::write(dir.join("other.txt"), "x").unwrap();
+            }
+        });
+        let prs = FakePrOpener::default();
+        let seed = seed_for(
+            &w,
+            "r1",
+            &["sh", "-c", "echo MISSING-FILE-MARKER; test -f done.txt"],
+        );
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert!(
+            matches!(run.outcome, Outcome::PrOpened { .. }),
+            "{:?}",
+            run.log
+        );
+        assert_eq!(run.attempts, 2);
+        let prompts = agent.prompts();
+        assert!(!prompts[0].contains("did not pass"));
+        assert!(prompts[1].contains("did not pass") && prompts[1].contains("MISSING-FILE-MARKER"));
+    }
+
+    #[test]
+    fn an_agent_that_changes_nothing_is_reported_and_nothing_is_pushed() {
+        let w = world("nochange");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let prs = FakePrOpener::default();
+        let run = run_seed(&seed_for(&w, "n1", &["true"]), &agent, &prs, &config(&w)).unwrap();
+        assert_eq!(run.outcome, Outcome::NoChanges);
+        assert!(!pushed(&w, "heartwood/n1"));
+    }
+
+    #[test]
+    fn the_cost_budget_stops_further_attempts() {
+        let w = world("budget");
+        let agent = EditingAgent::new(2.0, |n, dir| {
+            std::fs::write(dir.join(format!("w{n}.txt")), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let mut seed = seed_for(&w, "b1", &["test", "-f", "done.txt"]);
+        seed.budget.max_cost_usd = Some(1.0);
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert_eq!(run.outcome, Outcome::BudgetExhausted);
+        assert_eq!(run.attempts, 1);
+        assert_eq!(agent.calls.lock().unwrap()[0].max_cost_usd, Some(1.0));
+    }
+
+    #[test]
+    fn draft_autonomy_opens_a_draft_pr_and_auto_merge_is_refused() {
+        let w = world("modes");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let mut seed = seed_for(&w, "d1", &["test", "-f", "done.txt"]);
+        seed.autonomy = Autonomy::Draft;
+        run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert!(prs.opened.lock().unwrap()[0].1.draft);
+
+        seed.id = "d2".into();
+        seed.autonomy = Autonomy::AutoMerge;
+        let error = run_seed(&seed, &agent, &prs, &config(&w)).unwrap_err();
+        assert!(matches!(error, PipelineError::Unsupported(_)));
+    }
+
+    #[test]
+    fn an_agent_cut_off_mid_run_is_never_pushed_even_if_a_weak_check_passes() {
+        let w = world("cutoff");
+        let mut agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "half").unwrap();
+        });
+        agent.fail_attempt = Some(1);
+        let prs = FakePrOpener::default();
+        let mut cfg = config(&w);
+        cfg.max_attempts = 1;
+        let run = run_seed(
+            &seed_for(&w, "c1", &["test", "-f", "done.txt"]),
+            &agent,
+            &prs,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            run.outcome,
+            Outcome::AgentStopped {
+                reason: "max turns".into()
+            }
+        );
+        assert!(run.gate.is_none());
+        assert!(!pushed(&w, "heartwood/c1"));
+    }
+
+    #[test]
+    fn an_unsupported_repository_costs_nothing() {
+        struct Never;
+        impl PrOpener for Never {
+            fn supports(&self, _: &str) -> bool {
+                false
+            }
+            fn open(&self, _: &str, _: &PullRequest) -> Result<String, crate::pr::PrError> {
+                unreachable!()
+            }
+        }
+        let w = world("unsupported");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let error =
+            run_seed(&seed_for(&w, "u1", &["true"]), &agent, &Never, &config(&w)).unwrap_err();
+        assert!(matches!(error, PipelineError::Unsupported(_)));
+        assert!(agent.prompts().is_empty());
+        assert!(!w.root.join("home").exists());
+    }
+
+    #[test]
+    fn a_failed_pr_open_keeps_the_pushed_branch_and_the_cost_and_blocks_a_blind_rerun() {
+        let w = world("pr-fail");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        *prs.fail_with.lock().unwrap() = Some("boom".into());
+        let seed = seed_for(&w, "again", &["test", "-f", "done.txt"]);
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert_eq!(
+            run.outcome,
+            Outcome::PrFailed {
+                branch: "heartwood/again".into(),
+                message: "gh failed (scripted): boom".into()
+            }
+        );
+        assert_eq!(run.usage.cost_usd, Some(0.1));
+        assert!(pushed(&w, "heartwood/again"));
+        // Re-running the same id would redo the paid work and fail at the push: it is refused
+        // before the agent runs.
+        let calls = agent.prompts().len();
+        let error = run_seed(&seed, &agent, &prs, &config(&w)).unwrap_err();
+        assert!(
+            error.to_string().contains("already exists on origin"),
+            "{error}"
+        );
+        assert_eq!(agent.prompts().len(), calls);
+    }
+
+    #[test]
+    fn an_error_mid_run_keeps_the_usage_and_log_and_cleans_up() {
+        let w = world("midrun");
+        let prs = FakePrOpener::default();
+        let seed = seed_for(&w, "crash1", &["true"]);
+        let run = run_seed(&seed, &Crashing, &prs, &config(&w)).unwrap();
+        assert!(matches!(run.outcome, Outcome::Errored { .. }));
+        assert!(run.log.iter().any(|l| l.contains("boom")));
+        // The same id can run again: nothing was left behind.
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let seed2 = seed_for(&w, "crash1", &["test", "-f", "done.txt"]);
+        let run2 = run_seed(&seed2, &agent, &prs, &config(&w)).unwrap();
+        assert!(
+            matches!(run2.outcome, Outcome::PrOpened { .. }),
+            "{:?}",
+            run2.log
+        );
+    }
+
+    #[test]
+    fn files_the_checks_create_are_not_committed() {
+        let w = world("artifacts");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let seed = seed_for(
+            &w,
+            "art1",
+            &[
+                "sh",
+                "-c",
+                "test -f done.txt && echo junk > build-output.bin",
+            ],
+        );
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert!(
+            matches!(run.outcome, Outcome::PrOpened { .. }),
+            "{:?}",
+            run.log
+        );
+        let files = git(
+            &w.origin,
+            &["show", "--name-only", "--format=", "heartwood/art1"],
+        );
+        assert_eq!(files, "done.txt");
+        assert_eq!(run.files, vec!["done.txt".to_string()]);
+    }
+
+    #[test]
+    fn leftovers_from_a_failed_attempts_checks_do_not_reach_the_commit_after_a_retry() {
+        let w = world("retry-junk");
+        let agent = EditingAgent::new(0.1, |n, dir| {
+            let name = if n == 1 { "wrong.txt" } else { "done.txt" };
+            std::fs::write(dir.join(name), "x").unwrap();
+        });
+        // Every run of the check writes junk; it passes only once done.txt exists.
+        let seed = seed_for(
+            &w,
+            "rj1",
+            &["sh", "-c", "echo junk > leftover.bin; test -f done.txt"],
+        );
+        let prs = FakePrOpener::default();
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert!(
+            matches!(run.outcome, Outcome::PrOpened { .. }),
+            "{:?}",
+            run.log
+        );
+        assert_eq!(run.attempts, 2);
+        let files = git(
+            &w.origin,
+            &["show", "--name-only", "--format=", "heartwood/rj1"],
+        );
+        assert!(!files.contains("leftover.bin"), "{files}");
+    }
+
+    #[test]
+    fn a_check_that_rewrites_the_agents_files_fails_instead_of_passing_unseen_content() {
+        let w = world("rewrite");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "unformatted").unwrap();
+        });
+        let seed = seed_for(&w, "rw1", &["sh", "-c", "echo formatted > done.txt"]);
+        let prs = FakePrOpener::default();
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert_eq!(run.outcome, Outcome::GateFailed, "{:?}", run.log);
+        assert!(!pushed(&w, "heartwood/rw1"));
+        assert!(agent.prompts()[1].contains("rewrote files"));
+    }
+
+    #[test]
+    fn a_failed_push_keeps_the_commit_on_its_local_branch() {
+        let w = world("pushfail");
+        let origin = w.origin.clone();
+        let agent = EditingAgent::new(0.1, move |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+            // The remote disappears while the agent works, so the push cannot succeed.
+            std::fs::remove_dir_all(&origin).unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let seed = seed_for(&w, "pf1", &["test", "-f", "done.txt"]);
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert!(
+            matches!(run.outcome, Outcome::PushFailed { .. }),
+            "{:?}",
+            run.log
+        );
+        assert!(prs.opened.lock().unwrap().is_empty());
+        let repos = w.root.join("home/repos");
+        let clone = std::fs::read_dir(&repos)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(git(&clone, &["branch", "--list", "heartwood/pf1"]).contains("heartwood/pf1"));
+        assert_eq!(
+            git(
+                &clone,
+                &["show", "--name-only", "--format=", "heartwood/pf1"]
+            ),
+            "done.txt"
+        );
+    }
+
+    #[test]
+    fn one_unreported_cost_makes_the_running_total_untrustworthy_for_the_rest_of_the_run() {
+        let w = world("cost-once");
+        let agent = CostOnce(EditingAgent::new(0.6, |n, dir| {
+            std::fs::write(dir.join(format!("w{n}.txt")), "x").unwrap();
+        }));
+        let mut seed = seed_for(&w, "co1", &["test", "-f", "done.txt"]);
+        seed.budget.max_cost_usd = Some(1.0);
+        let mut cfg = config(&w);
+        cfg.max_attempts = 5;
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &cfg).unwrap();
+        assert_eq!(run.outcome, Outcome::BudgetExhausted, "{:?}", run.log);
+        assert_eq!(run.attempts, 2);
+    }
+
+    #[test]
+    fn a_cost_cap_with_unreported_cost_stops_after_one_attempt() {
+        let w = world("nocost");
+        let agent = Silent(EditingAgent::new(0.1, |n, dir| {
+            std::fs::write(dir.join(format!("w{n}.txt")), "x").unwrap();
+        }));
+        let mut seed = seed_for(&w, "nc1", &["test", "-f", "done.txt"]);
+        seed.budget.max_cost_usd = Some(1.0);
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert_eq!(run.outcome, Outcome::BudgetExhausted);
+        assert_eq!(run.attempts, 1);
+    }
+}

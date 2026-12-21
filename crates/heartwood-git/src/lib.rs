@@ -240,6 +240,21 @@ impl SharedClone {
             ],
         )
         .is_ok();
+        let on_origin = git(
+            &self.path,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/remotes/origin/{branch}"),
+            ],
+        )
+        .is_ok();
+        if on_origin {
+            return Err(GitError::Invalid(format!(
+                "branch {branch} already exists on origin: an earlier run published it. Open its pull request, or delete it (git push origin --delete) or pick a new seed id"
+            )));
+        }
         if exists {
             return Err(GitError::Invalid(format!(
                 "branch {branch} already exists in {}: delete it (git branch -D) or pick a new seed id",
@@ -296,7 +311,7 @@ impl Worktree {
 
     /// The agent has write access to this directory, so before work is committed or published
     /// check it is still on its own branch and that branch still grew from where it started.
-    fn verify_branch(&self) -> Result<(), GitError> {
+    pub fn verify_branch(&self) -> Result<(), GitError> {
         // `symbolic-ref` names the full ref, unlike `--abbrev-ref`, which can be ambiguous when a
         // tag or remote shares the short name. Fails on a detached HEAD.
         let on = self
@@ -387,6 +402,172 @@ impl Worktree {
         self.head().map(Some)
     }
 
+    /// A fingerprint of the content of `paths`, to tell whether something rewrote them between
+    /// two moments (for example a check that runs a formatter over the agent's files).
+    pub fn fingerprint(&self, paths: &[String]) -> Result<String, GitError> {
+        let (present, missing): (Vec<&String>, Vec<&String>) =
+            paths.iter().partition(|p| self.path.join(p).is_file());
+        let mut args = vec!["hash-object", "--"];
+        args.extend(present.iter().map(|p| p.as_str()));
+        let hashes = if present.is_empty() {
+            String::new()
+        } else {
+            self.git(&args)?
+        };
+        Ok(format!("{present:?}\n{hashes}\n{missing:?}"))
+    }
+
+    /// Undoes everything outside `keep`: untracked files that are not git-ignored are deleted and
+    /// tracked files that were modified go back to their starting content. Git-ignored output
+    /// (`target/`, `node_modules/`) is left alone, since it may have been there before. Run after the checks, so
+    /// what they leave behind can neither be committed nor leak into the next attempt.
+    pub fn restore_outside(&self, keep: &[String]) -> Result<(), GitError> {
+        let keep: std::collections::HashSet<&str> = keep.iter().map(String::as_str).collect();
+        let untracked = self.git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+        for name in untracked
+            .split('\0')
+            .filter(|n| !n.is_empty() && !keep.contains(n))
+        {
+            let path = self.path.join(name);
+            // Not following links: a symlink is removed itself, never what it points at.
+            let removed = match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+                Ok(_) => std::fs::remove_file(&path),
+                Err(_) => Ok(()),
+            };
+            removed.map_err(GitError::Spawn)?;
+        }
+        let modified = self.git(&[
+            "diff",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            &self.start,
+            "--",
+        ])?;
+        let mut revert = Vec::new();
+        for name in modified
+            .split('\0')
+            .filter(|n| !n.is_empty() && !keep.contains(n))
+        {
+            let in_start = !self
+                .git(&[
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "--name-only",
+                    &self.start,
+                    "--",
+                    name,
+                ])?
+                .is_empty();
+            if in_start {
+                revert.push(name);
+            } else {
+                // Added (and staged) by someone after the start: unstage it and delete it.
+                self.git(&[
+                    "--literal-pathspecs",
+                    "rm",
+                    "--cached",
+                    "-q",
+                    "-f",
+                    "--ignore-unmatch",
+                    "--",
+                    name,
+                ])?;
+                let _ = std::fs::remove_file(self.path.join(name));
+            }
+        }
+        if !revert.is_empty() {
+            let mut args = vec!["--literal-pathspecs", "checkout", self.start.as_str(), "--"];
+            args.extend(revert);
+            self.git(&args)?;
+        }
+        Ok(())
+    }
+
+    /// Commits exactly `paths` (what the checks saw and passed), and nothing else: files the
+    /// checks themselves created (build output, caches) or anything the agent staged outside
+    /// that set stay out of the commit. Paths are literal, never patterns.
+    pub fn commit_paths(
+        &self,
+        message: &str,
+        author: &Author,
+        paths: &[String],
+    ) -> Result<Option<String>, GitError> {
+        self.verify_branch()?;
+        // The published commit is always this one, with this message and author. Anything the
+        // agent committed itself (despite being told not to) is folded into the working tree
+        // first: the branch goes back to its start and the files stay as they are, so what is
+        // committed is exactly the gated file list and no commit or file outside it survives.
+        if self.head()? != self.start {
+            self.git(&["reset", "-q", "--mixed", &self.start])?;
+        }
+        // A listed file that is gone and was never in the starting commit cannot be recorded
+        // (a check may have consumed it); a listed file that is gone but was tracked is a
+        // deletion and is recorded.
+        let mut keep = Vec::new();
+        for path in paths {
+            let known = !self
+                .git(&[
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "--name-only",
+                    "HEAD",
+                    "--",
+                    path,
+                ])?
+                .is_empty();
+            if self.path.join(path).symlink_metadata().is_ok() || known {
+                keep.push(path.clone());
+            }
+        }
+        let paths = &keep[..];
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let mut add = vec!["--literal-pathspecs", "add", "--all", "--"];
+        add.extend(paths.iter().map(String::as_str));
+        self.git(&add)?;
+        let mut staged = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--name-only",
+            "--",
+        ];
+        staged.extend(paths.iter().map(String::as_str));
+        if self.git(&staged)?.is_empty() {
+            return Ok(None);
+        }
+        let name = format!("user.name={}", author.name);
+        let email = format!("user.email={}", author.email);
+        let mut commit = vec![
+            "--literal-pathspecs",
+            "-c",
+            &name,
+            "-c",
+            &email,
+            "commit",
+            "--no-verify",
+            "--no-gpg-sign",
+            "-m",
+            message,
+            "--",
+        ];
+        commit.extend(paths.iter().map(String::as_str));
+        self.git(&commit)?;
+        self.head().map(Some)
+    }
+
+    /// Removes the working directory and the local branch. What was pushed stays on `origin`.
+    /// Leaving either behind would make the next run of the same seed id refuse to start.
+    pub fn discard(&self) -> Result<(), GitError> {
+        let _guard = lock();
+        let removed = self.remove_locked();
+        let deleted = git(&self.clone, &["branch", "-D", "--", &self.branch]).map(|_| ());
+        removed.and(deleted)
+    }
+
     pub fn head(&self) -> Result<String, GitError> {
         self.git(&["rev-parse", "HEAD"])
     }
@@ -401,8 +582,34 @@ impl Worktree {
 
     /// Removes the working directory. The branch stays in the shared clone.
     pub fn remove(&self) -> Result<(), GitError> {
+        let _guard = lock();
+        self.remove_locked()
+    }
+
+    fn remove_locked(&self) -> Result<(), GitError> {
         let target = self.path.to_string_lossy().into_owned();
-        git(&self.clone, &["worktree", "remove", "--force", &target]).map(|_| ())
+        // Twice `--force` also removes a locked worktree.
+        let removed = git(
+            &self.clone,
+            &["worktree", "remove", "--force", "--force", &target],
+        );
+        if removed.is_ok() {
+            return Ok(());
+        }
+        // Git could not do it (a file the OS will not delete, damaged metadata): delete the
+        // directory ourselves and let git forget the worktree, so the branch can go too.
+        let _ = std::fs::remove_dir_all(&self.path);
+        git(&self.clone, &["worktree", "prune"])?;
+        if self.path.exists() {
+            removed.map(|_| ())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The shared clone this worktree belongs to (where its branch lives).
+    pub fn clone_path(&self) -> &Path {
+        &self.clone
     }
 }
 
@@ -785,6 +992,265 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn commit_paths_commits_only_the_named_files_and_treats_them_literally() {
+        let f = setup("paths");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/cp1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("wanted.txt"), "w").unwrap();
+        std::fs::write(tree.path.join("artifact.log"), "junk").unwrap();
+        std::fs::write(tree.path.join("*.txt"), "star").unwrap();
+        git(&tree.path, &["add", "artifact.log"]).unwrap();
+        let paths = vec!["wanted.txt".to_string(), "*.txt".to_string()];
+        tree.commit_paths("feat: x", &Author::default(), &paths)
+            .unwrap()
+            .unwrap();
+        let committed = git(&tree.path, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
+        let mut names: Vec<_> = committed.lines().collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["*.txt", "wanted.txt"]);
+    }
+
+    #[test]
+    fn discard_frees_the_seed_id_for_another_run() {
+        let f = setup("discard");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/di1", "main")
+            .unwrap();
+        tree.discard().unwrap();
+        clone
+            .create_worktree(&f.root, "heartwood/di1", "main")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_branch_already_published_to_origin_is_refused_before_any_work() {
+        let f = setup("onorigin");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/o1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("x.txt"), "x").unwrap();
+        tree.commit_all("feat: x", &Author::default()).unwrap();
+        tree.push().unwrap();
+        tree.discard().unwrap();
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let error = clone
+            .create_worktree(&f.root, "heartwood/o1", "main")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("already exists on origin"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn work_the_agent_committed_itself_is_republished_as_our_own_commit() {
+        let f = setup("selfcommit2");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/sc2", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("x.txt"), "x").unwrap();
+        git(&tree.path, &["add", "."]).unwrap();
+        git(
+            &tree.path,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@a",
+                "commit",
+                "-q",
+                "-m",
+                "wip",
+            ],
+        )
+        .unwrap();
+        // The agent then deleted a file it had committed: it must not survive in history.
+        std::fs::write(tree.path.join("secret.txt"), "s").unwrap();
+        git(&tree.path, &["add", "."]).unwrap();
+        git(
+            &tree.path,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@a",
+                "commit",
+                "-q",
+                "-m",
+                "wip2",
+            ],
+        )
+        .unwrap();
+        std::fs::remove_file(tree.path.join("secret.txt")).unwrap();
+        let files = tree.changed_files().unwrap();
+        assert_eq!(files, vec!["x.txt".to_string()]);
+        tree.commit_paths("feat: ours", &Author::default(), &files)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            git(&tree.path, &["log", "--format=%an|%s", "origin/main..HEAD"]).unwrap(),
+            "Heartwood|feat: ours"
+        );
+        assert_eq!(
+            git(&tree.path, &["ls-tree", "-r", "--name-only", "HEAD"]).unwrap(),
+            "a.txt\nx.txt"
+        );
+    }
+
+    #[test]
+    fn restore_outside_removes_what_checks_left_and_reverts_what_they_rewrote() {
+        let f = setup("restore");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/rs1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("mine.txt"), "m").unwrap();
+        let keep = vec!["mine.txt".to_string()];
+        std::fs::write(tree.path.join("junk.bin"), "j").unwrap();
+        std::fs::create_dir_all(tree.path.join("target/x")).unwrap();
+        std::fs::write(tree.path.join("target/x/o"), "o").unwrap();
+        std::fs::write(tree.path.join("a.txt"), "reformatted\n").unwrap();
+        tree.restore_outside(&keep).unwrap();
+        assert_eq!(tree.changed_files().unwrap(), keep);
+        assert_eq!(
+            std::fs::read_to_string(tree.path.join("a.txt")).unwrap(),
+            "one\n"
+        );
+    }
+
+    #[test]
+    fn fingerprint_changes_when_a_listed_file_is_rewritten() {
+        let f = setup("fp");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/fp1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("m.txt"), "1").unwrap();
+        let paths = vec!["m.txt".to_string(), "gone.txt".to_string()];
+        let before = tree.fingerprint(&paths).unwrap();
+        assert_eq!(before, tree.fingerprint(&paths).unwrap());
+        std::fs::write(tree.path.join("m.txt"), "2").unwrap();
+        assert_ne!(before, tree.fingerprint(&paths).unwrap());
+    }
+
+    #[test]
+    fn commit_paths_skips_a_listed_file_that_a_check_consumed() {
+        let f = setup("consumed");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/cs1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("keep.txt"), "k").unwrap();
+        let paths = vec!["keep.txt".to_string(), "consumed.txt".to_string()];
+        assert!(
+            tree.commit_paths("m", &Author::default(), &paths)
+                .unwrap()
+                .is_some()
+        );
+        let tree2 = clone
+            .create_worktree(&f.root, "heartwood/cs2", "main")
+            .unwrap();
+        std::fs::remove_file(tree2.path.join("a.txt")).unwrap();
+        tree2
+            .commit_paths("m", &Author::default(), &["a.txt".to_string()])
+            .unwrap();
+        assert_eq!(
+            git(&tree2.path, &["show", "--name-status", "--format=", "HEAD"]).unwrap(),
+            "D\ta.txt"
+        );
+    }
+
+    #[test]
+    fn commit_paths_survives_a_file_the_agent_deleted_and_committed_itself() {
+        let f = setup("selfrm");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/sr1", "main")
+            .unwrap();
+        git(&tree.path, &["rm", "-q", "a.txt"]).unwrap();
+        git(
+            &tree.path,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@a",
+                "commit",
+                "-q",
+                "-m",
+                "rm",
+            ],
+        )
+        .unwrap();
+        std::fs::write(tree.path.join("new.txt"), "n").unwrap();
+        let paths = tree.changed_files().unwrap();
+        assert_eq!(paths, vec!["a.txt".to_string(), "new.txt".to_string()]);
+        assert!(
+            tree.commit_paths("m", &Author::default(), &paths)
+                .unwrap()
+                .is_some()
+        );
+        let shown = git(&tree.path, &["show", "--name-status", "--format=", "HEAD"]).unwrap();
+        assert_eq!(shown, "D\ta.txt\nA\tnew.txt");
+    }
+
+    #[test]
+    fn restore_outside_handles_a_file_someone_staged_after_the_start() {
+        let f = setup("staged");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/st1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("gen.lock"), "g").unwrap();
+        git(&tree.path, &["add", "gen.lock"]).unwrap();
+        tree.restore_outside(&[]).unwrap();
+        assert!(!tree.path.join("gen.lock").exists());
+        assert!(tree.changed_files().unwrap().is_empty());
+    }
+
+    #[test]
+    fn discard_works_on_a_locked_worktree_and_frees_the_seed_id() {
+        let f = setup("locked");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/lk1", "main")
+            .unwrap();
+        git(
+            &clone.path,
+            &["worktree", "lock", tree.path.to_str().unwrap()],
+        )
+        .unwrap();
+        tree.discard().unwrap();
+        assert!(!tree.path.exists());
+        clone
+            .create_worktree(&f.root, "heartwood/lk1", "main")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_tag_is_not_accepted_as_the_base() {
+        let f = setup("tagbase");
+        let seed = f.root.join("seed");
+        git(&seed, &["tag", "v1.0"]).unwrap();
+        git(
+            &seed,
+            &["push", "-q", "--tags", "--", f.origin.to_str().unwrap()],
+        )
+        .unwrap();
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        assert!(
+            clone
+                .create_worktree(&f.root, "heartwood/tg1", "v1.0")
+                .is_err()
+        );
     }
 
     #[test]

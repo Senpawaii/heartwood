@@ -28,7 +28,9 @@ pub enum Autonomy {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
+    /// Across all attempts of the seed.
     pub max_cost_usd: Option<f64>,
+    /// For each agent run: a seed with several attempts can use this many turns on each.
     pub max_turns: Option<u32>,
 }
 
@@ -45,6 +47,10 @@ pub struct Seed {
     pub autonomy: Autonomy,
     #[serde(default)]
     pub budget: Budget,
+    /// Title of the pull request and commit. Repos that enforce Conventional Commits (such as
+    /// grimoire-lab) need it written to their rule, so the seed author gives it.
+    #[serde(default)]
+    pub pr_title: Option<String>,
 }
 
 /// Every message names the fix, because an agent sees it at the moment it breaks the rule.
@@ -76,6 +82,10 @@ pub enum SeedError {
         "repo.base_ref {0:?} is not usable: use a branch or tag name made of letters, digits, '/', '.', '_' or '-', not starting with '-' or '.', with no '..'"
     )]
     BadBaseRef(String),
+    #[error(
+        "pr_title {0:?} is not usable: give one line of at most 200 characters, for example \"docs: fix the README\""
+    )]
+    BadPrTitle(String),
     #[error("budget.max_cost_usd must be a positive number")]
     BadMaxCost,
     #[error("budget.max_turns must be at least 1")]
@@ -137,6 +147,14 @@ impl Seed {
             && self.id.starts_with(|c: char| c.is_ascii_alphanumeric());
         if !id_ok {
             errors.push(SeedError::BadId(self.id.clone()));
+        }
+        if let Some(title) = &self.pr_title
+            && (title.trim().is_empty()
+                || title.trim() != title
+                || title.chars().any(char::is_control)
+                || title.chars().count() > 200)
+        {
+            errors.push(SeedError::BadPrTitle(title.clone()));
         }
         if self.goal.trim().is_empty() {
             errors.push(SeedError::EmptyGoal);
@@ -205,6 +223,7 @@ mod tests {
             },
             autonomy: Autonomy::default(),
             budget: Budget::default(),
+            pr_title: None,
         }
     }
 
@@ -233,6 +252,21 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_multi_line_or_empty_pr_title_is_rejected() {
+        for title in ["", "  ", "a\nb", "a\u{0}b", "a\tb", " lead", "trail "] {
+            let mut s = seed();
+            s.pr_title = Some(title.into());
+            assert!(matches!(
+                s.validate().unwrap_err()[..],
+                [SeedError::BadPrTitle(_)]
+            ));
+        }
+        let mut s = seed();
+        s.pr_title = Some("docs: fix the README".into());
+        assert!(s.validate().is_ok());
     }
 
     #[test]

@@ -3,7 +3,10 @@ use std::process::ExitCode;
 
 use std::time::Duration;
 
+use heartwood_adapter::ClaudeCodeAdapter;
 use heartwood_daemon::load_seed;
+use heartwood_daemon::pipeline::{Outcome, PipelineConfig, run_seed};
+use heartwood_daemon::pr::GhApiPrOpener;
 use heartwood_gate::{CheckOutcome, run_gate};
 
 /// Each check may run this long before it is stopped and counted as failed.
@@ -27,9 +30,10 @@ fn main() -> ExitCode {
             }
         },
         [command, path, workdir] if command == "gate" => gate(path, workdir),
+        [command, path, work_root] if command == "run" => run(path, work_root),
         _ => {
             eprintln!(
-                "usage: heartwood check-seed <seed.json>\n       heartwood gate <seed.json> <workdir>"
+                "usage: heartwood check-seed <seed.json>\n       heartwood gate <seed.json> <workdir>\n       heartwood run <seed.json> <work-root>   (reads $HEARTWOOD_TRAILER)"
             );
             ExitCode::from(2)
         }
@@ -61,5 +65,72 @@ fn gate(path: &str, workdir: &str) -> ExitCode {
     } else {
         println!("gate failed");
         ExitCode::FAILURE
+    }
+}
+
+/// Runs one seed end to end: worktree, Claude Code, the gate, and a pull request. Commit and PR
+/// text end with `$HEARTWOOD_TRAILER` when it is set (for example attribution lines).
+fn run(path: &str, work_root: &str) -> ExitCode {
+    let seed = match load_seed(&PathBuf::from(path)) {
+        Ok(seed) => seed,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if seed.pr_title.is_none() {
+        eprintln!(
+            "note: the seed has no pr_title, so the commit and PR title will be a guess (chore: ...). Repositories that check titles need one."
+        );
+    }
+    let commands: Vec<&[String]> = seed.done_when.iter().map(|c| c.argv.as_slice()).collect();
+    for argv in ClaudeCodeAdapter::inexpressible(commands.iter().copied()) {
+        eprintln!(
+            "note: the agent cannot run `{}` itself (it has characters that cannot be allowed safely); the gate still runs it",
+            argv.join(" ")
+        );
+    }
+    let agent = ClaudeCodeAdapter::default().allowing_commands(commands);
+    let mut config = PipelineConfig::new(PathBuf::from(work_root));
+    config.trailer = std::env::var("HEARTWOOD_TRAILER").unwrap_or_default();
+    match run_seed(&seed, &agent, &GhApiPrOpener, &config) {
+        Ok(run) => {
+            for line in &run.log {
+                println!("{line}");
+            }
+            println!(
+                "attempts {}, cost {}",
+                run.attempts,
+                run.usage
+                    .cost_usd
+                    .map_or("unknown".to_string(), |c| format!("${c:.2}"))
+            );
+            match run.outcome {
+                Outcome::PrOpened { url } => {
+                    println!("pull request: {url}");
+                    ExitCode::SUCCESS
+                }
+                Outcome::PrFailed { branch, message } => {
+                    println!(
+                        "the work is done and checked, and branch {branch} is pushed, but the pull request could not be opened ({message}). Open it from that branch; do not re-run this seed."
+                    );
+                    ExitCode::FAILURE
+                }
+                Outcome::PushFailed { branch, message } => {
+                    println!(
+                        "the work is committed on local branch {branch} in the shared clone but the push failed ({message}). Push that branch by hand; do not re-run this seed."
+                    );
+                    ExitCode::FAILURE
+                }
+                other => {
+                    println!("no pull request: {other:?}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
     }
 }
