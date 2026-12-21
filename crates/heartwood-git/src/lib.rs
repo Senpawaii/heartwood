@@ -311,7 +311,7 @@ impl Worktree {
 
     /// The agent has write access to this directory, so before work is committed or published
     /// check it is still on its own branch and that branch still grew from where it started.
-    fn verify_branch(&self) -> Result<(), GitError> {
+    pub fn verify_branch(&self) -> Result<(), GitError> {
         // `symbolic-ref` names the full ref, unlike `--abbrev-ref`, which can be ambiguous when a
         // tag or remote shares the short name. Fails on a detached HEAD.
         let on = self
@@ -417,8 +417,9 @@ impl Worktree {
         Ok(format!("{present:?}\n{hashes}\n{missing:?}"))
     }
 
-    /// Undoes everything outside `keep`: files that appeared (build output, caches) are deleted
-    /// and files that were modified go back to their starting content. Run after the checks, so
+    /// Undoes everything outside `keep`: untracked files that are not git-ignored are deleted and
+    /// tracked files that were modified go back to their starting content. Git-ignored output
+    /// (`target/`, `node_modules/`) is left alone, since it may have been there before. Run after the checks, so
     /// what they leave behind can neither be committed nor leak into the next attempt.
     pub fn restore_outside(&self, keep: &[String]) -> Result<(), GitError> {
         let keep: std::collections::HashSet<&str> = keep.iter().map(String::as_str).collect();
@@ -444,13 +445,41 @@ impl Worktree {
             &self.start,
             "--",
         ])?;
-        let stale: Vec<&str> = modified
+        let mut revert = Vec::new();
+        for name in modified
             .split('\0')
             .filter(|n| !n.is_empty() && !keep.contains(n))
-            .collect();
-        if !stale.is_empty() {
+        {
+            let in_start = !self
+                .git(&[
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "--name-only",
+                    &self.start,
+                    "--",
+                    name,
+                ])?
+                .is_empty();
+            if in_start {
+                revert.push(name);
+            } else {
+                // Added (and staged) by someone after the start: unstage it and delete it.
+                self.git(&[
+                    "--literal-pathspecs",
+                    "rm",
+                    "--cached",
+                    "-q",
+                    "-f",
+                    "--ignore-unmatch",
+                    "--",
+                    name,
+                ])?;
+                let _ = std::fs::remove_file(self.path.join(name));
+            }
+        }
+        if !revert.is_empty() {
             let mut args = vec!["--literal-pathspecs", "checkout", self.start.as_str(), "--"];
-            args.extend(stale);
+            args.extend(revert);
             self.git(&args)?;
         }
         Ok(())
@@ -476,7 +505,7 @@ impl Worktree {
                     "--literal-pathspecs",
                     "ls-tree",
                     "--name-only",
-                    &self.start,
+                    "HEAD",
                     "--",
                     path,
                 ])?
@@ -1079,6 +1108,53 @@ mod tests {
             git(&tree2.path, &["show", "--name-status", "--format=", "HEAD"]).unwrap(),
             "D\ta.txt"
         );
+    }
+
+    #[test]
+    fn commit_paths_survives_a_file_the_agent_deleted_and_committed_itself() {
+        let f = setup("selfrm");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/sr1", "main")
+            .unwrap();
+        git(&tree.path, &["rm", "-q", "a.txt"]).unwrap();
+        git(
+            &tree.path,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@a",
+                "commit",
+                "-q",
+                "-m",
+                "rm",
+            ],
+        )
+        .unwrap();
+        std::fs::write(tree.path.join("new.txt"), "n").unwrap();
+        let paths = vec!["a.txt".to_string(), "new.txt".to_string()];
+        assert!(
+            tree.commit_paths("m", &Author::default(), &paths)
+                .unwrap()
+                .is_some()
+        );
+        let shown = git(&tree.path, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
+        assert_eq!(shown, "new.txt");
+    }
+
+    #[test]
+    fn restore_outside_handles_a_file_someone_staged_after_the_start() {
+        let f = setup("staged");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/st1", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("gen.lock"), "g").unwrap();
+        git(&tree.path, &["add", "gen.lock"]).unwrap();
+        tree.restore_outside(&[]).unwrap();
+        assert!(!tree.path.join("gen.lock").exists());
+        assert!(tree.changed_files().unwrap().is_empty());
     }
 
     #[test]

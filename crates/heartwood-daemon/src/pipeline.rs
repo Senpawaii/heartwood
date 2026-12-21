@@ -171,6 +171,9 @@ fn drive(
             max_cost_usd: remaining,
         })?;
         run.usage.add(&outcome.usage);
+        // Right away, so an agent that left its branch or rewrote history fails the run now
+        // instead of after more paid attempts.
+        tree.verify_branch()?;
 
         // An agent that was cut off left partial work. The gate is not asked about it: a weak
         // check could pass on half a change.
