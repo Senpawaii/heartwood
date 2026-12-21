@@ -68,6 +68,9 @@ pub enum Outcome {
     /// The branch was pushed but the pull request could not be opened. Open it from `branch`:
     /// the work is done and checked.
     PrFailed { branch: String, message: String },
+    /// The work was committed but the push failed. The commit is kept on the local branch of the
+    /// shared clone; nothing else was lost, and re-running the agent is not needed.
+    PushFailed { branch: String, message: String },
     /// Something failed after the run started. Usage and log up to that point are kept.
     Errored { message: String },
 }
@@ -125,7 +128,14 @@ pub fn run_seed(
     }
     // Always, success or error: the directory and local branch must not outlive the run. A
     // pushed branch stays on the remote.
-    if let Err(error) = tree.discard() {
+    // The one exception: a commit that could not be pushed lives only on its local branch, so
+    // only the directory goes.
+    let cleaned = if matches!(run.outcome, Outcome::PushFailed { .. }) {
+        tree.remove()
+    } else {
+        tree.discard()
+    };
+    if let Err(error) = cleaned {
         log.push(format!("could not clean up the worktree: {error}"));
     }
     run.log = log;
@@ -268,7 +278,15 @@ fn publish(
         run.outcome = Outcome::NoChanges;
         return Ok(());
     }
-    tree.push()?;
+    if let Err(error) = tree.push() {
+        // The commit exists only in the local branch now: keep it (see `run_seed`) and say so.
+        log.push(format!("push failed: {error}"));
+        run.outcome = Outcome::PushFailed {
+            branch: tree.branch.clone(),
+            message: error.to_string(),
+        };
+        return Ok(());
+    }
     log.push(format!("pushed {}", tree.branch));
     let pr = PullRequest {
         title,
@@ -862,6 +880,41 @@ mod tests {
         assert_eq!(run.outcome, Outcome::GateFailed, "{:?}", run.log);
         assert!(!pushed(&w, "heartwood/rw1"));
         assert!(agent.prompts()[1].contains("rewrote files"));
+    }
+
+    #[test]
+    fn a_failed_push_keeps_the_commit_on_its_local_branch() {
+        let w = world("pushfail");
+        let origin = w.origin.clone();
+        let agent = EditingAgent::new(0.1, move |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+            // The remote disappears while the agent works, so the push cannot succeed.
+            std::fs::remove_dir_all(&origin).unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let seed = seed_for(&w, "pf1", &["test", "-f", "done.txt"]);
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert!(
+            matches!(run.outcome, Outcome::PushFailed { .. }),
+            "{:?}",
+            run.log
+        );
+        assert!(prs.opened.lock().unwrap().is_empty());
+        let repos = w.root.join("home/repos");
+        let clone = std::fs::read_dir(&repos)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(git(&clone, &["branch", "--list", "heartwood/pf1"]).contains("heartwood/pf1"));
+        assert_eq!(
+            git(
+                &clone,
+                &["show", "--name-only", "--format=", "heartwood/pf1"]
+            ),
+            "done.txt"
+        );
     }
 
     #[test]

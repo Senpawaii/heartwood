@@ -111,6 +111,12 @@ fn run(path: &str, work_root: &str) -> ExitCode {
                     );
                     ExitCode::FAILURE
                 }
+                Outcome::PushFailed { branch, message } => {
+                    println!(
+                        "the work is committed on local branch {branch} in the shared clone but the push failed ({message}). Push that branch by hand; do not re-run this seed."
+                    );
+                    ExitCode::FAILURE
+                }
                 other => {
                     println!("no pull request: {other:?}");
                     ExitCode::FAILURE

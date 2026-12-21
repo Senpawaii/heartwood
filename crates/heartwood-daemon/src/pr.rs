@@ -58,7 +58,7 @@ pub fn github_slug(url: &str) -> Option<(String, String)> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
     // `.` and `..` are made of allowed characters but would change the API path.
-    let valid = |part: &str| valid(part) && !part.starts_with('.');
+    let valid = |part: &str| valid(part) && !part.chars().all(|c| c == '.');
     (valid(owner) && valid(repo)).then(|| (owner.to_string(), repo.to_string()))
 }
 
@@ -158,6 +158,14 @@ mod tests {
     }
 
     #[test]
+    fn dot_prefixed_repository_names_such_as_dot_github_are_allowed() {
+        assert_eq!(
+            github_slug("https://github.com/acme/.github"),
+            Some(("acme".into(), ".github".into()))
+        );
+    }
+
+    #[test]
     fn other_hosts_and_odd_paths_are_not_github_repos() {
         for url in [
             "https://gitlab.com/a/b",
@@ -167,6 +175,7 @@ mod tests {
             "/local/path",
             "https://github.com/../orgs",
             "https://github.com/a/..",
+            "https://github.com/a/.",
         ] {
             assert_eq!(github_slug(url), None, "{url}");
         }
