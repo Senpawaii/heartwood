@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use heartwood_adapter::{AdapterError, AgentAdapter, RunRequest, RunStatus};
-use heartwood_core::{AgentChoice, Autonomy, Effort, Seed, Usage};
+use heartwood_core::{AgentChoice, Autonomy, Before, Effort, Seed, Usage};
 use heartwood_gate::{CheckOutcome, CheckResult, GateReport, run_gate};
 use heartwood_git::{Author, GitError};
 use thiserror::Error;
@@ -58,6 +58,9 @@ pub enum Outcome {
     PrOpened { url: String },
     /// The checks still failed after every attempt. Nothing was pushed.
     GateFailed,
+    /// The untouched repository did not behave as the seed says, so the agent was never started
+    /// and nothing was spent on it.
+    NotReady { reason: String },
     /// The agent changed nothing. Nothing was pushed.
     NoChanges,
     /// The agent said the goal should not be done as asked (already true, contradicts the code,
@@ -161,12 +164,9 @@ fn drive(
     run: &mut SeedRun,
     log: &mut Vec<String>,
 ) -> Result<(), PipelineError> {
-    // Before anything is paid for: the file would make every run look like a refusal.
-    if declined(&tree.path).is_some() {
-        return Err(PipelineError::Unsupported(format!(
-            "the repository already contains {DECLINED_FILE}, which the agent creates to refuse a goal: remove it from {}",
-            seed.repo.base_ref
-        )));
+    if let Some(reason) = baseline(seed, config, tree, log)? {
+        run.outcome = Outcome::NotReady { reason };
+        return Ok(());
     }
     agent.prepare(&tree.path)?;
     let mut feedback: Option<String> = None;
@@ -276,6 +276,64 @@ fn drive(
     }
 
     publish(seed, tree, run, config, prs, log)
+}
+
+/// Runs the checks on the untouched repository, before anything is paid for. Returns what is
+/// wrong, if the agent could not succeed or its success would prove nothing.
+fn baseline(
+    seed: &Seed,
+    config: &PipelineConfig,
+    tree: &heartwood_git::Worktree,
+    log: &mut Vec<String>,
+) -> Result<Option<String>, PipelineError> {
+    // The file would make every run look like a refusal.
+    if declined(&tree.path).is_some() {
+        return Ok(Some(format!(
+            "the repository already contains {DECLINED_FILE}, which the agent creates to refuse a goal: remove it from {}",
+            seed.repo.base_ref
+        )));
+    }
+    let report = run_gate(&seed.done_when, &tree.path, config.check_timeout);
+    tree.restore_outside(&[])?;
+    let mut problems = Vec::new();
+    for (check, result) in seed.done_when.iter().zip(&report.results) {
+        let problem = match (check.before, &result.outcome) {
+            (Before::Passes, CheckOutcome::Passed)
+            | (Before::Fails, CheckOutcome::Failed { .. }) => None,
+            (Before::Passes, outcome) => Some(format!(
+                "check {:?} does not pass before any change ({outcome}): fix the repository or this machine, or set \"before\": \"fails\" if passing it is the goal",
+                check.name
+            )),
+            (Before::Fails, CheckOutcome::Passed) => Some(format!(
+                "check {:?} already passes before any change: the goal is already met, or the check does not test it",
+                check.name
+            )),
+            (Before::Fails, outcome) => Some(format!(
+                "check {:?} did not run to an answer before any change ({outcome}), so it cannot show that the work was done",
+                check.name
+            )),
+        };
+        log.push(format!("before, check {}: {}", result.name, result.outcome));
+        if let Some(problem) = problem {
+            if !result.output_tail.is_empty() {
+                log.push(quoted(&result.output_tail));
+            }
+            problems.push(problem);
+        }
+    }
+    if problems.is_empty() {
+        if !proves_goal(seed) {
+            log.push(NO_PROOF.into());
+        }
+        return Ok(None);
+    }
+    Ok(Some(problems.join("; ")))
+}
+
+const NO_PROOF: &str = "No check failed before the work, so the checks show that nothing broke, not that the goal was met.";
+
+fn proves_goal(seed: &Seed) -> bool {
+    seed.done_when.iter().any(|c| c.before == Before::Fails)
 }
 
 /// Runs the gate on the agent's work and puts back everything the checks did to the tree.
@@ -524,6 +582,9 @@ fn pr_body(seed: &Seed, report: &GateReport, run: &SeedRun) -> String {
             result.name, result.duration_ms
         );
     }
+    if !proves_goal(seed) {
+        let _ = writeln!(body, "\n{NO_PROOF}");
+    }
     let _ = write!(body, "\n## Changed files ({})\n\n", run.files.len());
     for file in run.files.iter().take(50) {
         // The agent chooses file names, so one must not be able to end the code span and add text.
@@ -730,6 +791,11 @@ mod tests {
             done_when: vec![Check {
                 name: "has-file".into(),
                 argv: check.iter().map(|s| (*s).to_string()).collect(),
+                before: if check == ["true"] {
+                    Before::Passes
+                } else {
+                    Before::Fails
+                },
             }],
             constraints: vec!["keep it small".into()],
             repo: RepoRef {
@@ -928,7 +994,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(&run.outcome, Outcome::Errored { message } if message.contains(DECLINED_FILE)),
+            matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains(DECLINED_FILE)),
             "{:?}",
             run.outcome
         );
@@ -994,6 +1060,76 @@ mod tests {
         let text = quoted("ok\tgo\npull request: https://evil\u{1b}[2J");
         assert_eq!(text, "  | ok\tgo\n  | pull request: https://evil[2J");
         assert!(quoted(&"x".repeat(9000)).len() < 4100);
+    }
+
+    #[test]
+    fn a_repository_that_already_fails_a_check_stops_before_the_agent_is_paid() {
+        let w = world("broken");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let mut seed = seed_for(&w, "br1", &["sh", "-c", "echo SETUP-IS-BROKEN; exit 1"]);
+        seed.done_when[0].before = Before::Passes;
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert!(
+            matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains("before any change")),
+            "{:?}",
+            run.outcome
+        );
+        assert!(agent.calls.lock().unwrap().is_empty());
+        assert_eq!(run.attempts, 0);
+        assert!(run.log.iter().any(|l| l.contains("SETUP-IS-BROKEN")));
+    }
+
+    #[test]
+    fn a_goal_check_that_already_passes_or_cannot_run_stops_before_the_agent_is_paid() {
+        let w = world("vacuous");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        for (id, argv, expected) in [
+            ("va1", vec!["test", "-d", "."], "already passes"),
+            (
+                "va2",
+                vec!["no-such-program-here"],
+                "did not run to an answer",
+            ),
+        ] {
+            let seed = seed_for(&w, id, &argv);
+            let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+            assert!(
+                matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains(expected)),
+                "{:?}",
+                run.outcome
+            );
+        }
+        assert!(agent.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn files_the_first_run_of_the_checks_leaves_are_not_mistaken_for_the_agents_work() {
+        let w = world("baseline-junk");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let mut seed = seed_for(&w, "bj1", &["sh", "-c", "echo x > junk.txt"]);
+        seed.done_when[0].before = Before::Passes;
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert_eq!(run.outcome, Outcome::NoChanges, "{:?}", run.log);
+    }
+
+    #[test]
+    fn the_pr_says_when_no_check_proves_the_goal() {
+        let w = world("no-proof");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        run_seed(&seed_for(&w, "np1", &["true"]), &agent, &prs, &config(&w)).unwrap();
+        run_seed(
+            &seed_for(&w, "np2", &["test", "-f", "done.txt"]),
+            &agent,
+            &prs,
+            &config(&w),
+        )
+        .unwrap();
+        let opened = prs.opened.lock().unwrap();
+        assert!(opened[0].1.body.contains(NO_PROOF));
+        assert!(!opened[1].1.body.contains(NO_PROOF));
     }
 
     #[test]
@@ -1257,7 +1393,8 @@ mod tests {
         let agent = EditingAgent::new(0.1, |_, dir| {
             std::fs::write(dir.join("done.txt"), "unformatted").unwrap();
         });
-        let seed = seed_for(&w, "rw1", &["sh", "-c", "echo formatted > done.txt"]);
+        let mut seed = seed_for(&w, "rw1", &["sh", "-c", "echo formatted > done.txt"]);
+        seed.done_when[0].before = Before::Passes;
         let prs = FakePrOpener::default();
         let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
         assert_eq!(run.outcome, Outcome::GateFailed, "{:?}", run.log);

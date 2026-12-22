@@ -148,6 +148,7 @@ mod tests {
         Check {
             name: name.into(),
             argv: argv.iter().map(|s| (*s).to_string()).collect(),
+            before: heartwood_core::Before::Passes,
         }
     }
 
