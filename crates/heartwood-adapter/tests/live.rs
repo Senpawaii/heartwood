@@ -1,4 +1,5 @@
 use heartwood_adapter::{AgentAdapter, ClaudeCodeAdapter, RunRequest, RunStatus};
+use heartwood_core::Effort;
 
 /// Runs the real `claude` CLI once. Costs a few cents of subscription usage.
 /// `HEARTWOOD_LIVE=1 cargo test -p heartwood-adapter --test live -- --ignored`
@@ -18,6 +19,7 @@ fn a_real_headless_run_completes_and_reports_usage() {
             prompt: "Reply with exactly: ok".into(),
             workdir: std::env::temp_dir(),
             model: None,
+            effort: Some(Effort::Low),
             max_turns: Some(1),
             max_cost_usd: Some(1.0),
         })

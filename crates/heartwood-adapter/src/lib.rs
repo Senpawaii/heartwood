@@ -3,7 +3,7 @@ mod fake;
 
 use std::path::{Path, PathBuf};
 
-use heartwood_core::Usage;
+use heartwood_core::{Effort, Usage};
 use thiserror::Error;
 
 pub use claude::ClaudeCodeAdapter;
@@ -14,6 +14,7 @@ pub struct RunRequest {
     pub prompt: String,
     pub workdir: PathBuf,
     pub model: Option<String>,
+    pub effort: Option<Effort>,
     pub max_turns: Option<u32>,
     pub max_cost_usd: Option<f64>,
 }

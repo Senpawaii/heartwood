@@ -135,6 +135,9 @@ impl ClaudeCodeAdapter {
         if let Some(model) = &request.model {
             args.extend(["--model".into(), model.clone()]);
         }
+        if let Some(effort) = request.effort {
+            args.extend(["--effort".into(), effort.as_str().into()]);
+        }
         if let Some(turns) = request.max_turns {
             args.extend(["--max-turns".into(), turns.to_string()]);
         }
@@ -301,6 +304,7 @@ mod tests {
             prompt: "do it".into(),
             workdir: PathBuf::from("."),
             model: None,
+            effort: None,
             max_turns: None,
             max_cost_usd: None,
         }
@@ -345,12 +349,14 @@ mod tests {
     fn args_never_include_the_prompt_and_apply_limits() {
         let mut r = request();
         r.model = Some("sonnet".into());
+        r.effort = Some(heartwood_core::Effort::Low);
         r.max_turns = Some(20);
         r.max_cost_usd = Some(2.5);
         let args = ClaudeCodeAdapter::default().args(&r);
         assert!(!args.iter().any(|a| a.contains("do it")));
         for pair in [
             ["--model", "sonnet"],
+            ["--effort", "low"],
             ["--max-turns", "20"],
             ["--max-budget-usd", "2.5"],
         ] {

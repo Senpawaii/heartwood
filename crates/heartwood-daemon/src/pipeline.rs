@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use heartwood_adapter::{AdapterError, AgentAdapter, RunRequest, RunStatus};
-use heartwood_core::{Autonomy, Seed, Usage};
+use heartwood_core::{Autonomy, Effort, Seed, Usage};
 use heartwood_gate::{CheckOutcome, CheckResult, GateReport, run_gate};
 use heartwood_git::{Author, GitError};
 use thiserror::Error;
@@ -83,6 +83,8 @@ pub struct SeedRun {
     /// The last gate report, if the gate ran.
     pub gate: Option<GateReport>,
     pub files: Vec<String>,
+    /// What the agent said at the end of its last attempt: its own claim, not evidence.
+    pub notes: String,
     pub log: Vec<String>,
 }
 
@@ -116,6 +118,7 @@ pub fn run_seed(
         usage: Usage::default(),
         gate: None,
         files: Vec::new(),
+        notes: String::new(),
         log: Vec::new(),
     };
     // An error after the agent started must not lose what was spent or what happened, so it
@@ -177,11 +180,13 @@ fn drive(
         let outcome = agent.run(&RunRequest {
             prompt: build_prompt(seed, feedback.as_deref()),
             workdir: tree.path.clone(),
-            model: None,
+            model: seed.agent.model.clone(),
+            effort: seed.agent.effort,
             max_turns: seed.budget.max_turns,
             max_cost_usd: remaining,
         })?;
         run.usage.add(&outcome.usage);
+        run.notes = outcome.final_message;
         cost_unreported |= outcome.usage.cost_usd.is_none();
         // Right away, so an agent that left its branch or rewrote history fails the run now
         // instead of after more paid attempts.
@@ -204,7 +209,8 @@ fn drive(
         // own (build output, caches) that must not end up in the commit.
         let changed = tree.changed_files()?;
         if changed.is_empty() {
-            log.push("the agent changed nothing".into());
+            // The agent's reason ("already true", "cannot reproduce", "too risky") is the result.
+            log.push(format!("the agent changed nothing: {}", run.notes.trim()));
             run.outcome = Outcome::NoChanges;
             return Ok(());
         }
@@ -262,10 +268,7 @@ fn publish(
     let Some(report) = run.gate.as_ref() else {
         return Ok(());
     };
-    let body = with_trailer(
-        &pr_body(seed, report, &run.usage, run.attempts, &run.files),
-        &config.trailer,
-    );
+    let body = with_trailer(&pr_body(seed, report, run), &config.trailer);
     let title = seed
         .pr_title
         .clone()
@@ -348,8 +351,16 @@ pub fn build_prompt(seed: &Seed, feedback: Option<&str>) -> String {
     }
     prompt.push_str(
         "\nRules: change files only inside the current directory. Do not run git commit, git push or \
-         git checkout: the commit is made for you. Run the commands above yourself when you can and \
-         fix what they report. Keep the change as small as the goal allows.\n",
+         git checkout: the commit is made for you. Nobody will answer questions. How \
+         to reach the goal is up to you, but do only what it asks and keep the change small.\n\
+         \nChecking: while you work, run only what covers your change. When you think you are done, \
+         run each command above once, exactly as written, and fix what it reports. Do not re-run a \
+         command that passed unless you changed something since. If one is denied, move on: all of \
+         them are run again after you finish, and that run decides.\n\
+         \nIf the goal is already true, contradicts the code, or is too risky, change nothing and say \
+         why: that is a useful result.\n\
+         \nEnd with a short plain-text summary: what you changed, what is still weak or you could not \
+         check, and any other work you noticed but left alone.\n",
     );
     if let Some(feedback) = feedback {
         prompt.push_str("\nYour previous attempt did not pass. What the checks reported:\n");
@@ -371,13 +382,20 @@ fn describe_failures(report: &GateReport) -> String {
     text
 }
 
-fn pr_body(
-    seed: &Seed,
-    report: &GateReport,
-    usage: &Usage,
-    attempts: u32,
-    files: &[String],
-) -> String {
+/// Agent text as a code block: published as written, but it cannot notify people with an
+/// `@name`, close issues or restyle the page. The fence is longer than any inside the text.
+fn fenced(text: &str) -> String {
+    let text: String = text.trim().chars().take(4000).collect();
+    let longest = text
+        .split(|c| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}text\n{text}\n{fence}")
+}
+
+fn pr_body(seed: &Seed, report: &GateReport, run: &SeedRun) -> String {
     let goal: String = seed.goal.trim().chars().take(4000).collect();
     let mut body = format!("## Goal\n\n{goal}\n\n## Checks\n\n");
     for result in &report.results {
@@ -392,15 +410,25 @@ fn pr_body(
             result.name, result.duration_ms
         );
     }
-    let _ = write!(body, "\n## Changed files ({})\n\n", files.len());
-    for file in files.iter().take(50) {
+    let _ = write!(body, "\n## Changed files ({})\n\n", run.files.len());
+    for file in run.files.iter().take(50) {
         let _ = writeln!(body, "- `{file}`");
+    }
+    if !run.notes.trim().is_empty() {
+        let _ = write!(
+            body,
+            "\n## Agent's notes\n\nThe agent's own account. The checks above are the evidence.\n\n{}\n",
+            fenced(&run.notes)
+        );
     }
     let _ = write!(
         body,
-        "\n## Run\n\nSeed `{}`, {attempts} attempt(s), cost {}.\n",
+        "\n## Run\n\nSeed `{}`, model {}, effort {}, {} attempt(s), cost {}.\n",
         seed.id,
-        usage
+        seed.agent.model.as_deref().unwrap_or("default"),
+        seed.agent.effort.map_or("default", Effort::as_str),
+        run.attempts,
+        run.usage
             .cost_usd
             .map_or("unknown".to_string(), |c| format!("${c:.2}"))
     );
@@ -415,7 +443,7 @@ mod tests {
     use std::sync::Mutex;
 
     use heartwood_adapter::{Detected, RunOutcome};
-    use heartwood_core::{Budget, Check, RepoRef};
+    use heartwood_core::{AgentChoice, Budget, Check, RepoRef};
 
     use super::*;
     use crate::pr::FakePrOpener;
@@ -472,7 +500,7 @@ mod tests {
             };
             Ok(RunOutcome {
                 status,
-                final_message: "done".into(),
+                final_message: "left alone: ```x``` for @someone".into(),
                 usage: Usage {
                     cost_usd: Some(self.cost),
                     ..Usage::default()
@@ -590,6 +618,7 @@ mod tests {
             },
             autonomy: Autonomy::VerifiedPr,
             budget: Budget::default(),
+            agent: AgentChoice::default(),
             pr_title: Some("docs: add done.txt".into()),
         }
     }
@@ -639,6 +668,42 @@ mod tests {
             "docs: add done.txt"
         );
         assert!(!w.root.join("home/work").join("p1").exists());
+    }
+
+    #[test]
+    fn the_seeds_model_and_effort_reach_the_agent_and_the_pr() {
+        let w = world("choice");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let mut seed = seed_for(&w, "ch1", &["test", "-f", "done.txt"]);
+        seed.agent = AgentChoice {
+            model: Some("opus".into()),
+            effort: Some(Effort::Medium),
+        };
+        run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let calls = agent.calls.lock().unwrap();
+        assert_eq!(calls[0].model.as_deref(), Some("opus"));
+        assert_eq!(calls[0].effort, Some(Effort::Medium));
+        let opened = prs.opened.lock().unwrap();
+        assert!(opened[0].1.body.contains("model opus, effort medium"));
+    }
+
+    #[test]
+    fn the_agents_notes_reach_the_pr_inside_a_fence_they_cannot_close() {
+        let w = world("notes");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let seed = seed_for(&w, "no1", &["test", "-f", "done.txt"]);
+        run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let body = prs.opened.lock().unwrap()[0].1.body.clone();
+        assert!(
+            body.contains("````text\nleft alone: ```x``` for @someone\n````"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -697,6 +762,11 @@ mod tests {
         let prs = FakePrOpener::default();
         let run = run_seed(&seed_for(&w, "n1", &["true"]), &agent, &prs, &config(&w)).unwrap();
         assert_eq!(run.outcome, Outcome::NoChanges);
+        assert!(
+            run.log.iter().any(|l| l.contains("left alone")),
+            "{:?}",
+            run.log
+        );
         assert!(!pushed(&w, "heartwood/n1"));
     }
 
