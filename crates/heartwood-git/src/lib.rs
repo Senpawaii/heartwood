@@ -338,8 +338,9 @@ impl SharedClone {
             &self.path,
             &[
                 "worktree",
-                "add", // Also when a folder of this name was deleted without telling git.
-                "--force", "--detach", &target, head,
+                "add", // Twice: also when a folder of this name was deleted without telling git, and
+                // git still holds it locked because it was stopped halfway.
+                "--force", "--force", "--detach", &target, head,
             ],
         )?;
         if let Some(edits) = edits {
@@ -1439,8 +1440,15 @@ mod tests {
             std::fs::read_to_string(path.join("a.txt")).unwrap(),
             "two\n"
         );
-        // One left by a killed run does not block the next.
+        // One left by a run that was killed, even while git was making it, does not block the next.
         std::mem::forget(snapshot);
+        std::fs::remove_dir_all(&path).unwrap();
+        let target = path.to_str().unwrap();
+        git(
+            &clone.path,
+            &["worktree", "add", "--detach", "--lock", target],
+        )
+        .unwrap();
         drop(tree.snapshot(&f.root).unwrap());
         assert!(!path.exists());
         assert_eq!(

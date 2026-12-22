@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use heartwood_adapter::{AdapterError, AgentAdapter, RunOutcome, RunRequest, RunStatus};
-use heartwood_core::{AgentChoice, Autonomy, Before, Effort, Seed, Usage};
+use heartwood_core::{AgentChoice, Autonomy, Before, Effort, Seed, Usage, Verdict};
 use heartwood_gate::{CheckOutcome, CheckResult, GateReport, run_gate};
-use heartwood_git::{Author, GitError};
+use heartwood_git::{Author, GitError, Snapshot};
 use heartwood_rings::{CheckRecord, Event, Recorder, RingError};
 use heartwood_verifier::{Change, Opinion, verify};
 use thiserror::Error;
@@ -35,6 +35,9 @@ pub struct PipelineConfig {
     /// Gives a second opinion on finished work, in shadow mode: it is written down and shown, and
     /// changes nothing. It should be an agent that can only read.
     pub verifier: Option<Arc<dyn AgentAdapter>>,
+    /// Told each line of the log as it happens. A run can take long, and may be stopped before it
+    /// returns.
+    pub on_line: fn(&str),
 }
 
 impl PipelineConfig {
@@ -47,6 +50,7 @@ impl PipelineConfig {
             trailer: String::new(),
             author: Author::default(),
             verifier: None,
+            on_line: |_| {},
         }
     }
 }
@@ -135,10 +139,12 @@ struct Journal<'a> {
     lines: Vec<String>,
     rings: &'a dyn Recorder,
     run: String,
+    on_line: fn(&str),
 }
 
 impl Journal<'_> {
     fn push(&mut self, line: String) {
+        (self.on_line)(&line);
         self.lines.push(line);
     }
 
@@ -235,6 +241,7 @@ pub fn run_seed(
         rings,
         // The same seed can run again, so its id alone does not name a run.
         run: format!("{}-{}", seed.id, started.as_millis()),
+        on_line: config.on_line,
     };
     // Nothing is spent on a run that cannot be recorded.
     rings.record(&log.run, &Event::Planted { seed: seed.clone() })?;
@@ -291,6 +298,14 @@ fn run_planted(
             message: error.to_string(),
         };
     }
+    // Sealed now, judged after the cleanup: the opinion may take long, and nothing should be left
+    // behind if the run is stopped meanwhile.
+    let to_judge = match (&run.outcome, config.verifier.as_deref()) {
+        (Outcome::PrOpened { url }, Some(verifier)) => {
+            Some((url.clone(), verifier, tree.snapshot(&config.work_root)))
+        }
+        _ => None,
+    };
     // Always, success or error: the directory and local branch must not outlive the run. A
     // pushed branch stays on the remote.
     // The one exception: a commit that could not be pushed lives only on its local branch, so
@@ -302,6 +317,14 @@ fn run_planted(
     };
     if let Err(error) = cleaned {
         log.push(format!("could not clean up the worktree: {error}"));
+    }
+    if let Some((url, verifier, snapshot)) = to_judge {
+        let opinion = second_opinion(seed, &run, verifier, snapshot, log);
+        let text = with_trailer(&opinion_comment(&opinion), &config.trailer);
+        if let Err(error) = prs.comment(&url, &text) {
+            log.push(format!("could not post the second opinion: {error}"));
+        }
+        run.opinion = Some(opinion);
     }
     Ok(run)
 }
@@ -576,19 +599,20 @@ fn check(
     Ok(report)
 }
 
-/// Asks the verifier about the committed work. Whatever it says or fails to say, the run goes on.
+/// Asks the verifier about the published work. Whatever it says or fails to say, the run is done.
 fn second_opinion(
     seed: &Seed,
-    tree: &heartwood_git::Worktree,
-    report: &GateReport,
-    config: &PipelineConfig,
+    run: &SeedRun,
+    verifier: &dyn AgentAdapter,
+    snapshot: Result<Snapshot, GitError>,
     log: &mut Journal,
-) -> Option<Opinion> {
-    let verifier = config.verifier.as_deref()?;
+) -> Opinion {
+    log.push(format!("asking {} for a second opinion", verifier.id()));
     let choice = AgentChoice::default();
-    let opinion = match tree.snapshot(&config.work_root) {
+    let opinion = match snapshot {
         Ok(snapshot) => {
-            let checks: Vec<String> = report.results.iter().map(|r| r.name.clone()).collect();
+            let results = run.gate.iter().flat_map(|report| &report.results);
+            let checks: Vec<String> = results.map(|r| r.name.clone()).collect();
             let change = Change {
                 goal: &seed.goal,
                 constraints: &seed.constraints,
@@ -620,7 +644,7 @@ fn second_opinion(
         opinion.verdict.as_str(),
         quoted(&describe_opinion(&opinion))
     ));
-    Some(opinion)
+    opinion
 }
 
 fn opinion_comment(opinion: &Opinion) -> String {
@@ -629,6 +653,12 @@ fn opinion_comment(opinion: &Opinion) -> String {
          it. On trial: it blocks nothing yet.\n",
         opinion.verdict.as_str()
     );
+    // Why there is no answer may be an error message with paths of this machine in it, and
+    // comments can be public.
+    if opinion.verdict == Verdict::Inconclusive {
+        text.push_str("\nIt gave no usable answer. The log of the run says why.\n");
+        return text;
+    }
     let details = describe_opinion(opinion);
     if !details.is_empty() {
         let _ = write!(text, "\n{}\n", fenced(&details));
@@ -703,15 +733,6 @@ fn publish(
         Ok(url) => {
             log.push(format!("opened {url}"));
             log.record(&Event::Opened { pr: url.clone() });
-            // Last, because it may take long and changes nothing: whatever happens now, the pull
-            // request is there.
-            run.opinion = second_opinion(seed, tree, report, config, log);
-            if let Some(opinion) = &run.opinion {
-                let text = with_trailer(&opinion_comment(opinion), &config.trailer);
-                if let Err(error) = prs.comment(&url, &text) {
-                    log.push(format!("could not post the second opinion: {error}"));
-                }
-            }
             run.outcome = Outcome::PrOpened { url };
         }
         Err(error) => {
@@ -1755,6 +1776,9 @@ mod tests {
                 assert!(run.cost().contains("$0.10 plus $0.20"));
             } else {
                 assert!(body.contains("Second opinion: inconclusive"), "{body}");
+                // The raw error is for the log, not for a comment that may be public.
+                assert!(!body.contains("boom"), "{body}");
+                assert!(run.log.iter().any(|line| line.contains("boom")));
                 assert!(summary.cost_incomplete());
             }
             let (prompt, files) = judge.saw.lock().unwrap()[0].clone();

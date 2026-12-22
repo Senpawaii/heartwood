@@ -194,6 +194,7 @@ fn run(path: &str, work_root: &str) -> ExitCode {
     let agent = ClaudeCodeAdapter::default().allowing_commands(commands);
     let mut config = PipelineConfig::new(PathBuf::from(work_root));
     config.verifier = Some(Arc::new(ClaudeCodeAdapter::read_only()));
+    config.on_line = |line| println!("{line}");
     config.trailer = std::env::var("HEARTWOOD_TRAILER").unwrap_or_default();
     let rings = match std::fs::create_dir_all(work_root)
         .map_err(|e| e.to_string())
@@ -207,9 +208,6 @@ fn run(path: &str, work_root: &str) -> ExitCode {
     };
     match run_seed(&seed, &agent, &GhApiPrOpener, &rings, &config) {
         Ok(run) => {
-            for line in &run.log {
-                println!("{line}");
-            }
             println!("attempts {}, cost {}", run.attempts, run.cost());
             match run.outcome {
                 Outcome::PrOpened { url } => {

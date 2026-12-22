@@ -189,7 +189,12 @@ impl RunSummary {
         } else if self.closed {
             "closed without merging"
         } else {
-            self.outcome.as_deref().unwrap_or("no ending recorded")
+            let unfinished = if self.pr.is_some() {
+                "pull request opened"
+            } else {
+                "no ending recorded"
+            };
+            self.outcome.as_deref().unwrap_or(unfinished)
         }
     }
 
