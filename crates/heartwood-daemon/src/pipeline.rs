@@ -210,7 +210,7 @@ fn drive(
                 quoted(&reason)
             ));
             feedback = Some(format!(
-                "Your previous attempt stopped before finishing ({reason}). Continue from the current files: changes already there are your own work, so if they are complete, finish normally instead of declining."
+                "Your previous attempt stopped before finishing ({reason}). Continue from the current files."
             ));
             stopped_early = Some(reason);
             continue;
@@ -391,7 +391,10 @@ pub fn build_prompt(seed: &Seed, feedback: Option<&str>) -> String {
     if let Some(feedback) = feedback {
         prompt.push_str("\nYour previous attempt did not pass. What the checks reported:\n");
         prompt.push_str(feedback);
-        prompt.push_str("\nFix this without undoing what already works.\n");
+        prompt.push_str(
+            "\nFix this without undoing what already works. Changes already in the files are your own \
+             work: if they are complete, finish normally instead of declining.\n",
+        );
     }
     prompt
 }
@@ -413,16 +416,15 @@ fn shell_words(argv: &[String]) -> String {
     argv.iter().map(word).collect::<Vec<_>>().join(" ")
 }
 
-/// Whether the agent used the marker [`build_prompt`] gives it for refusing a goal. Only the
-/// start of the message counts, so a summary that mentions the word does not discard the work;
-/// case and Markdown emphasis are ignored.
+/// Whether the agent used the marker [`build_prompt`] gives it for refusing a goal: the message
+/// begins with the word DECLINED, or with "declined:" in any case. Markdown emphasis is ignored.
+/// Only the beginning counts, so a summary that mentions the word further down does not discard
+/// finished work.
 fn declined(notes: &str) -> bool {
-    let start: String = notes
-        .chars()
-        .filter(|c| !c.is_whitespace() && !"*_`#".contains(*c))
-        .take("DECLINED:".len())
-        .collect();
-    start.eq_ignore_ascii_case("DECLINED:")
+    let start = notes.trim_start_matches(|c: char| c.is_whitespace() || "*_`#".contains(c));
+    let word: String = start.chars().take_while(|c| c.is_alphanumeric()).collect();
+    let after = start[word.len()..].trim_start_matches(['*', '_', '`', ' ']);
+    word == "DECLINED" || (word.eq_ignore_ascii_case("declined") && after.starts_with(':'))
 }
 
 /// Agent text made safe to show: bounded, and without control characters that could drive a
@@ -836,12 +838,15 @@ mod tests {
             "\n**DECLINED:** x",
             "**Declined**: x",
             "`DECLINED:` x",
+            "## DECLINED\n\nIt contradicts the code",
+            "DECLINED - too risky",
         ] {
             assert!(declined(yes), "{yes}");
         }
         for no in [
             "",
             "Done.\n- DECLINED: renaming the helper, out of scope",
+            "DECLINEDX: no such word",
             "Declined to rename the helper; the goal is done",
             "> DECLINED: quoted",
         ] {
@@ -917,6 +922,8 @@ mod tests {
         assert!(!pushed(&w, "heartwood/f1"));
         assert!(prs.opened.lock().unwrap().is_empty());
         assert!(!run.gate.unwrap().passed());
+        // A retry has no memory: it must not take finished work for "already true" and decline.
+        assert!(agent.prompts()[1].contains("finish normally instead of declining"));
     }
 
     #[test]

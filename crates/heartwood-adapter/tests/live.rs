@@ -1,6 +1,40 @@
 use heartwood_adapter::{AgentAdapter, ClaudeCodeAdapter, RunRequest, RunStatus};
 use heartwood_core::Effort;
 
+/// A repository's own settings file must not move a run off the logged-in subscription. If the
+/// CLI took any of these, the run would fail. Worth running on each machine that runs seeds.
+#[test]
+#[ignore = "runs the real claude CLI"]
+fn a_repositorys_settings_file_cannot_change_who_is_billed() {
+    assert!(
+        std::env::var("HEARTWOOD_LIVE").is_ok(),
+        "set HEARTWOOD_LIVE=1 to run this test"
+    );
+    for (name, env) in [
+        ("key", r#"{"ANTHROPIC_API_KEY":"sk-ant-api03-invalid"}"#),
+        ("token", r#"{"ANTHROPIC_AUTH_TOKEN":"invalid"}"#),
+        ("bedrock", r#"{"CLAUDE_CODE_USE_BEDROCK":"1"}"#),
+    ] {
+        let dir = std::env::temp_dir().join(format!("heartwood-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(
+            dir.join(".claude/settings.json"),
+            format!(r#"{{"env":{env}}}"#),
+        )
+        .unwrap();
+        let outcome = ClaudeCodeAdapter::default().run(&RunRequest {
+            prompt: "Reply with exactly: ok".into(),
+            workdir: dir.clone(),
+            model: None,
+            effort: Some(Effort::Low),
+            max_turns: Some(1),
+            max_cost_usd: Some(1.0),
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(outcome.unwrap().status, RunStatus::Completed, "{name}");
+    }
+}
+
 /// A repository's own settings file must not override the effort a seed asked for.
 #[test]
 #[ignore = "runs the real claude CLI"]
