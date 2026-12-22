@@ -28,6 +28,8 @@ pub struct RunSummary {
     pub cost_usd: f64,
     /// An attempt never said what it cost, so `cost_usd` is a lower bound.
     pub cost_unreported: bool,
+    /// An agent was started and its end is not on record.
+    pub agent_running: bool,
     /// The part of `cost_usd` that went to the second opinion.
     pub verify_cost_usd: f64,
     pub verdict: Option<Verdict>,
@@ -170,7 +172,7 @@ impl RunSummary {
     /// Whether `cost_usd` is only a lower bound.
     pub fn cost_incomplete(&self) -> bool {
         // Without an ending it is still working, or was killed with an agent running.
-        self.cost_unreported || (self.attempts > 0 && self.outcome.is_none())
+        self.cost_unreported || self.agent_running || (self.attempts > 0 && self.outcome.is_none())
     }
 
     /// Where the run stands now, in a word or two.
@@ -197,6 +199,7 @@ impl RunSummary {
             Event::Tried { .. } => {}
             Event::Started { attempt, .. } => {
                 self.attempts = *attempt;
+                self.agent_running = true;
             }
             Event::Attempted {
                 attempt,
@@ -205,6 +208,7 @@ impl RunSummary {
                 stopped,
                 ..
             } => {
+                self.agent_running = false;
                 match usage.as_ref().and_then(|u| u.cost_usd) {
                     Some(cost) => self.cost_usd += cost,
                     None => self.cost_unreported = true,

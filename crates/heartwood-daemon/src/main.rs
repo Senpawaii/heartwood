@@ -73,8 +73,9 @@ fn eval(set: &str, work_root: &str, agent: &[String]) -> ExitCode {
         .map_err(|e| format!("could not read {set}: {e}"))
         .and_then(|text| serde_json::from_str(&text).map_err(|e| format!("{set}: {e}")))
         .and_then(|cases| {
-            let folder = std::path::absolute(path.parent().unwrap_or(Path::new(".")))
-                .map_err(|e| e.to_string())?;
+            // Absolute first: a bare file name has an empty parent.
+            let set_path = std::path::absolute(path).map_err(|e| e.to_string())?;
+            let folder = set_path.parent().unwrap_or(Path::new("/"));
             let work_root = std::path::absolute(work_root).map_err(|e| e.to_string())?;
             let verifier = ClaudeCodeAdapter::read_only();
             let used = verifier.resolve(&choice);
@@ -86,7 +87,7 @@ fn eval(set: &str, work_root: &str, agent: &[String]) -> ExitCode {
             );
             // Comparing descriptions is easy work, and there is one comparison per case.
             let judge = ClaudeCodeAdapter::read_only().with_default_model("haiku");
-            let results = run_eval(&cases, &folder, &work_root, &verifier, &choice, &judge)
+            let results = run_eval(&cases, folder, &work_root, &verifier, &choice, &judge)
                 .map_err(|e| e.to_string())?;
             print!("{results}");
             let file = work_root.join(format!("eval-{}.json", std::process::id()));
@@ -209,15 +210,7 @@ fn run(path: &str, work_root: &str) -> ExitCode {
             for line in &run.log {
                 println!("{line}");
             }
-            println!(
-                "attempts {}, cost {}",
-                run.attempts,
-                match run.usage.cost_usd {
-                    Some(cost) => format!("${cost:.2}"),
-                    None if run.attempts == 0 => "$0.00".to_string(),
-                    None => "unknown".to_string(),
-                }
-            );
+            println!("attempts {}, cost {}", run.attempts, run.cost());
             match run.outcome {
                 Outcome::PrOpened { url } => {
                     println!("pull request: {url}");

@@ -188,6 +188,25 @@ pub struct SeedRun {
     pub log: Vec<String>,
 }
 
+impl SeedRun {
+    /// What the run cost, in words.
+    pub fn cost(&self) -> String {
+        let shown = |cost: Option<f64>| cost.map_or("unknown".into(), |c| format!("${c:.2}"));
+        let agent = if self.attempts == 0 {
+            shown(Some(0.0))
+        } else {
+            shown(self.usage.cost_usd)
+        };
+        match &self.opinion {
+            Some(opinion) => format!(
+                "{agent} plus {} for the second opinion",
+                shown(opinion.usage.as_ref().and_then(|u| u.cost_usd))
+            ),
+            None => agent,
+        }
+    }
+}
+
 pub fn run_seed(
     seed: &Seed,
     agent: &dyn AgentAdapter,
@@ -642,8 +661,6 @@ fn publish(
         branch: tree.branch.clone(),
         commit,
     });
-    run.opinion = second_opinion(seed, tree, report, config, log);
-    let body = with_trailer(&pr_body(seed, report, run), &config.trailer);
     if let Err(error) = tree.push() {
         // The commit exists only in the local branch now: keep it (see `run_seed`) and say so.
         log.push(format!("push failed: {error}"));
@@ -654,6 +671,9 @@ fn publish(
         return Ok(());
     }
     log.push(format!("pushed {}", tree.branch));
+    // After the push: from here on the work cannot be lost, however long this takes.
+    run.opinion = second_opinion(seed, tree, report, config, log);
+    let body = with_trailer(&pr_body(seed, report, run), &config.trailer);
     let pr = PullRequest {
         title,
         body,
@@ -952,9 +972,7 @@ fn pr_body(seed: &Seed, report: &GateReport, run: &SeedRun) -> String {
         run.agent.model.as_deref().unwrap_or("default"),
         run.agent.effort.map_or("default", Effort::as_str),
         run.attempts,
-        run.usage
-            .cost_usd
-            .map_or("unknown".to_string(), |c| format!("${c:.2}"))
+        run.cost()
     );
     body
 }
@@ -1718,6 +1736,7 @@ mod tests {
                 assert!(body.contains("Second opinion: fail") && body.contains("IS-EMPTY"));
                 assert_eq!(summary.verdict, Some(heartwood_core::Verdict::Fail));
                 assert!((summary.verify_cost_usd - 0.2).abs() < 1e-9);
+                assert!(body.contains("$0.10 plus $0.20 for the second opinion"));
             } else {
                 assert!(body.contains("Second opinion: inconclusive"), "{body}");
                 assert!(summary.cost_incomplete());

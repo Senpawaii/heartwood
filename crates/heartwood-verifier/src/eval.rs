@@ -8,7 +8,7 @@ use heartwood_adapter::{AgentAdapter, RunRequest};
 use heartwood_core::{AgentChoice, Finding, Verdict};
 use serde::{Deserialize, Serialize};
 
-use crate::{Opinion, json_in};
+use crate::{Opinion, all_json_in};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,7 +114,7 @@ fn matches(
             max_cost_usd: Some(0.5),
         })
         .ok()?;
-    let answer: Matches = json_in(&outcome.final_message)?;
+    let answer: Matches = all_json_in(&outcome.final_message).pop()?;
     Some(
         (1..=bugs.len())
             .map(|n| answer.matched.contains(&n))

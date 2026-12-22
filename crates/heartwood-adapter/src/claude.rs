@@ -156,7 +156,14 @@ impl ClaudeCodeAdapter {
             .to_vec();
         // Without these two, a hook or MCP server committed in the repository being worked on runs
         // as the owner, with no trust prompt (seen on the real CLI).
-        args.extend(["--setting-sources", "user", "--strict-mcp-config"].map(String::from));
+        args.push("--strict-mcp-config".into());
+        if self.only_tools.is_some() {
+            // Leaves out the owner's settings too. A `Read` rule in them opens the whole machine
+            // to the agent, and this flag holds against one (both seen on the real CLI).
+            args.push("--restricted".into());
+        } else {
+            args.extend(["--setting-sources", "user"].map(String::from));
+        }
         args.extend(["--permission-mode".into(), self.permission_mode.clone()]);
         if let Some(tools) = self.only_tools {
             args.extend(["--tools".into(), tools.into()]);
@@ -379,6 +386,7 @@ mod tests {
     fn a_read_only_agent_has_only_tools_that_read() {
         let args = ClaudeCodeAdapter::read_only().args(&request()).join(" ");
         assert!(args.contains("--tools Read,Grep,Glob"), "{args}");
+        assert!(args.contains("--restricted") && !args.contains("--setting-sources"));
         assert!(!args.contains("acceptEdits") && !args.contains("--allowedTools"));
         let usual = ClaudeCodeAdapter::default().args(&request()).join(" ");
         assert!(!usual.contains("--tools"));

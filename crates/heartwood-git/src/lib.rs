@@ -343,6 +343,9 @@ impl SharedClone {
         snapshot.diff = git(
             path,
             &[
+                // Attributes from an empty tree, not from the files: a line in `.gitattributes`
+                // can make any file show as binary, without its content.
+                "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904",
                 "diff",
                 "--cached",
                 "--no-color",
@@ -1404,6 +1407,8 @@ mod tests {
             .unwrap();
         std::fs::write(tree.path.join("a.txt"), "two\n").unwrap();
         std::fs::write(tree.path.join("new.txt"), "new\n").unwrap();
+        // Must not hide the content of the change.
+        std::fs::write(tree.path.join(".gitattributes"), "*.txt -diff\n").unwrap();
         let paths = tree.changed_files().unwrap();
         tree.commit_paths("x", &Author::default(), &paths).unwrap();
         // Not committed, so not part of the change.
