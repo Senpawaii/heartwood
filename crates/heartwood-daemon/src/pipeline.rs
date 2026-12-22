@@ -171,6 +171,13 @@ fn drive(
     run: &mut SeedRun,
     log: &mut Vec<String>,
 ) -> Result<(), PipelineError> {
+    // Before anything is paid for: the file would make every run look like a refusal.
+    if declined(&tree.path).is_some() {
+        return Err(PipelineError::Unsupported(format!(
+            "the repository already contains {DECLINED_FILE}, which the agent creates to refuse a goal: remove it from {}",
+            seed.repo.base_ref
+        )));
+    }
     agent.prepare(&tree.path)?;
     let mut feedback: Option<String> = None;
     let mut stopped_early: Option<String> = None;
@@ -193,24 +200,22 @@ fn drive(
         run.attempts += 1;
         let attempt = run.attempts;
         log.push(format!("attempt {attempt}: running {}", agent.id()));
-        let outcome = agent.run(&RunRequest {
+        let result = agent.run(&RunRequest {
             prompt: build_prompt(seed, feedback.as_deref()),
             workdir: tree.path.clone(),
             model: run.agent.model.clone(),
             effort: run.agent.effort,
             max_turns: seed.budget.max_turns,
             max_cost_usd: remaining,
-        })?;
-        run.usage.add(&outcome.usage);
-        run.notes = outcome.final_message;
-        cost_unreported |= outcome.usage.cost_usd.is_none();
-        // Right away, so an agent that left its branch or rewrote history fails the run now
-        // instead of after more paid attempts.
-        tree.verify_branch()?;
-
-        // First, because an agent may be cut off right after declining, and a retry may decline on
-        // top of an earlier attempt's half-done change.
-        if let Some(reason) = declined(&tree.path) {
+        });
+        // First, because an agent may be cut off, time out or crash right after declining, and a
+        // retry may decline on top of an earlier attempt's half-done change.
+        let refusal = declined(&tree.path);
+        if let Ok(outcome) = &result {
+            run.usage.add(&outcome.usage);
+            run.notes.clone_from(&outcome.final_message);
+        }
+        if let Some(reason) = refusal {
             log.push(format!(
                 "the agent declined the goal: nothing was pushed\n{}",
                 quoted(&reason)
@@ -218,6 +223,11 @@ fn drive(
             run.outcome = Outcome::Declined { reason };
             return Ok(());
         }
+        let outcome = result?;
+        cost_unreported |= outcome.usage.cost_usd.is_none();
+        // Right away, so an agent that left its branch or rewrote history fails the run now
+        // instead of after more paid attempts.
+        tree.verify_branch()?;
 
         // An agent that was cut off left partial work. The gate is not asked about it: a weak
         // check could pass on half a change.
@@ -246,23 +256,7 @@ fn drive(
             run.outcome = Outcome::NoChanges;
             return Ok(());
         }
-        let before = tree.fingerprint(&changed)?;
-        let mut report = run_gate(&seed.done_when, &tree.path, config.check_timeout);
-        // What the checks left behind goes now, so it can neither be committed nor carry into
-        // the next attempt; and if they rewrote the agent's files, what was verified is not what
-        // would be committed, so that is a failure, not a pass.
-        let rewritten = tree.fingerprint(&changed)? != before;
-        tree.restore_outside(&changed)?;
-        if rewritten {
-            report.results.push(CheckResult {
-                name: "checks leave the agent's files alone".into(),
-                outcome: CheckOutcome::Failed {
-                    reason: "a check rewrote files the agent changed (a formatter, codegen or lockfile update?): make the change so the check has nothing to rewrite".into(),
-                },
-                duration_ms: 0,
-                output_tail: String::new(),
-            });
-        }
+        let report = check(seed, config, tree, &changed)?;
         for result in &report.results {
             log.push(format!("check {}: {}", result.name, result.outcome));
         }
@@ -286,6 +280,33 @@ fn drive(
     }
 
     publish(seed, tree, run, config, prs, log)
+}
+
+/// Runs the gate on the agent's work and puts back everything the checks did to the tree.
+fn check(
+    seed: &Seed,
+    config: &PipelineConfig,
+    tree: &heartwood_git::Worktree,
+    changed: &[String],
+) -> Result<GateReport, PipelineError> {
+    let before = tree.fingerprint(changed)?;
+    let mut report = run_gate(&seed.done_when, &tree.path, config.check_timeout);
+    // What the checks left behind goes now, so it can neither be committed nor carry into
+    // the next attempt; and if they rewrote the agent's files, what was verified is not what
+    // would be committed, so that is a failure, not a pass.
+    let rewritten = tree.fingerprint(changed)? != before;
+    tree.restore_outside(changed)?;
+    if rewritten {
+        report.results.push(CheckResult {
+            name: "checks leave the agent's files alone".into(),
+            outcome: CheckOutcome::Failed {
+                reason: "a check rewrote files the agent changed (a formatter, codegen or lockfile update?): make the change so the check has nothing to rewrite".into(),
+            },
+            duration_ms: 0,
+            output_tail: String::new(),
+        });
+    }
+    Ok(report)
 }
 
 /// Commits what the gate passed, pushes the branch and opens the pull request.
@@ -383,8 +404,10 @@ pub fn build_prompt(seed: &Seed, feedback: Option<&str>) -> String {
     }
     let _ = write!(
         prompt,
-        "\nIf the repository has a CLAUDE.md, AGENTS.md or CONTRIBUTING.md at its top, read it first and \
-         follow its conventions; where it conflicts with this message, this message wins.\n\
+        "\nIf the repository has a CLAUDE.md, AGENTS.md or CONTRIBUTING.md at its top, or rules in \
+         .claude/rules, read them first, with any file they import. Do the same for a CLAUDE.md or \
+         AGENTS.md in or above a folder you change. Follow their conventions; where they conflict \
+         with this message, this message wins.\n\
          \nRules: change files only inside the current directory. Do not run git commit, git push or \
          git checkout: the commit is made for you. Nobody will answer questions. How \
          to reach the goal is up to you, but do only what it asks and keep the change small.\n\
@@ -861,6 +884,72 @@ mod tests {
         assert_eq!(run.attempts, 2);
         assert!(!pushed(&w, "heartwood/de1"));
         assert!(agent.prompts()[0].contains(DECLINED_FILE));
+    }
+
+    /// Declines, then never reports back.
+    struct HangingAgent;
+
+    impl AgentAdapter for HangingAgent {
+        fn id(&self) -> &'static str {
+            "hanging"
+        }
+        fn detect(&self) -> Result<Detected, AdapterError> {
+            unreachable!()
+        }
+        fn run(&self, request: &RunRequest) -> Result<RunOutcome, AdapterError> {
+            std::fs::write(request.workdir.join(DECLINED_FILE), "too risky").unwrap();
+            Err(AdapterError::Parse("no result message".into()))
+        }
+    }
+
+    #[test]
+    fn a_refusal_survives_an_agent_that_never_reports_back() {
+        let w = world("hang");
+        let seed = seed_for(&w, "ha1", &["true"]);
+        let run = run_seed(&seed, &HangingAgent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert_eq!(
+            run.outcome,
+            Outcome::Declined {
+                reason: "too risky".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_repository_that_already_has_the_decline_file_is_refused_before_the_agent_runs() {
+        let w = world("preexisting");
+        let seed_dir = w.root.join("add-file");
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "{ok:?}");
+        };
+        git(
+            &w.root,
+            &["clone", "-q", w.origin.to_str().unwrap(), "add-file"],
+        );
+        std::fs::write(seed_dir.join(DECLINED_FILE), "old").unwrap();
+        git(&seed_dir, &["add", "."]);
+        git(&seed_dir, &["commit", "-qm", "x"]);
+        git(&seed_dir, &["push", "-q", "origin", "HEAD:main"]);
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let run = run_seed(
+            &seed_for(&w, "pe1", &["true"]),
+            &agent,
+            &FakePrOpener::default(),
+            &config(&w),
+        )
+        .unwrap();
+        assert!(
+            matches!(&run.outcome, Outcome::Errored { message } if message.contains(DECLINED_FILE)),
+            "{:?}",
+            run.outcome
+        );
+        assert!(agent.calls.lock().unwrap().is_empty());
     }
 
     #[test]
