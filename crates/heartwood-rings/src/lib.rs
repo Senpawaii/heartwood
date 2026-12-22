@@ -46,6 +46,9 @@ pub enum Event {
     Attempted {
         attempt: u32,
         usage: Option<Usage>,
+        /// Whether the agent program started at all.
+        #[serde(default = "yes")]
+        ran: bool,
         /// Why it stopped early or failed, if it did.
         stopped: Option<String>,
         /// The agent's own account: a claim, not evidence.
@@ -71,4 +74,9 @@ pub enum Event {
     Reopened,
     /// The merged change was undone.
     Reverted { at_ms: i64, commit: String },
+}
+
+/// What a ring from before `ran` existed means.
+fn yes() -> bool {
+    true
 }

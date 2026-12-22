@@ -1,6 +1,7 @@
 //! Opening pull requests. A trait so the pipeline can be tested without a network, and so a
 //! forge other than GitHub can be added without touching the pipeline.
 
+use std::ops::Range;
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -51,9 +52,14 @@ pub fn pull_request_parts(url: &str) -> Option<(String, String, u64)> {
 /// Asks the forge what became of a pull request.
 pub trait PrWatcher {
     fn state(&self, pr_url: &str) -> Result<PrState, PrError>;
-    /// The first pull request opened from `branch` since `since_ms`, for a run that pushed its work
-    /// but did not get to open one itself.
-    fn find(&self, repo_url: &str, branch: &str, since_ms: i64) -> Result<Option<String>, PrError>;
+    /// The pull request that was opened from `branch` in this period (milliseconds since 1970). Of
+    /// several, a merged one, or else an open one, or else the newest.
+    fn find(
+        &self,
+        repo_url: &str,
+        branch: &str,
+        period: Range<i64>,
+    ) -> Result<Option<String>, PrError>;
 }
 
 pub trait PrOpener {
@@ -158,7 +164,12 @@ impl PrWatcher for GhApiPrOpener {
         read_state(&out)
     }
 
-    fn find(&self, repo_url: &str, branch: &str, since_ms: i64) -> Result<Option<String>, PrError> {
+    fn find(
+        &self,
+        repo_url: &str,
+        branch: &str,
+        period: Range<i64>,
+    ) -> Result<Option<String>, PrError> {
         let (owner, repo) =
             github_slug(repo_url).ok_or_else(|| PrError::Unsupported(repo_url.to_string()))?;
         let out = gh_api(
@@ -170,14 +181,11 @@ impl PrWatcher for GhApiPrOpener {
                 &format!("head={owner}:{branch}"),
                 "-f",
                 "state=all",
-                "-f",
-                "sort=created",
-                "-f",
-                "direction=asc",
                 "--jq",
                 &format!(
-                    "[.[] | select((.created_at|fromdateiso8601) >= {}) | .html_url][0] // empty",
-                    since_ms / 1000
+                    "map(select((.created_at|fromdateiso8601) as $t | $t >= {} and $t < {})) | sort_by(.merged_at != null, .state == \"open\", .created_at) | last | .html_url // empty",
+                    period.start / 1000,
+                    period.end / 1000
                 ),
             ],
             Vec::new(),

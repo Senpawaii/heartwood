@@ -205,31 +205,56 @@ pub struct Worktree {
     git_dir: PathBuf,
 }
 
-fn says_it_reverts(message: &str, commit: &str, pull_request: &str, title: &str) -> bool {
-    let subject = message.lines().next().unwrap_or_default();
-    // A squash merge adds the pull request's number to its title; the revert may be named after
-    // the title without it.
-    let number = pull_request.rsplit_once('#').map_or("", |(_, n)| n);
-    let bare = title
-        .strip_suffix(&format!(" (#{number})"))
-        .unwrap_or(title);
-    let by_title = [title, bare].iter().any(|title| {
-        subject
-            .strip_prefix(&format!("Revert \"{title}\""))
-            // GitHub adds the number of the pull request that did the revert.
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" (#"))
-    });
-    by_title
-        || message.lines().any(|line| {
-            let by_hash = line
-                .strip_prefix("This reverts commit ")
-                .is_some_and(|rest| rest.starts_with(commit));
-            let by_number = line
-                .strip_prefix("Reverts ")
-                .and_then(|rest| rest.strip_prefix(pull_request))
-                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
-            by_hash || by_number
+/// A merged change, by every name a revert may use for it.
+struct Merged<'a> {
+    commits: Vec<&'a str>,
+    pull_request: &'a str,
+    title: &'a str,
+}
+
+impl Merged<'_> {
+    /// Whether the commit with this message says that it undoes the change.
+    fn undone_by(&self, message: &str) -> bool {
+        // An exact name decides: two changes can have the same title.
+        let mut named = false;
+        for line in message.lines() {
+            if let Some(rest) = line.strip_prefix("This reverts commit ") {
+                named = true;
+                let end = rest
+                    .find(|c: char| !c.is_ascii_hexdigit())
+                    .unwrap_or(rest.len());
+                // It may be shortened, as `git revert --reference` does.
+                if end >= 7 && self.commits.iter().any(|c| c.starts_with(&rest[..end])) {
+                    return true;
+                }
+            } else if let Some(rest) = line.strip_prefix("Reverts ")
+                && rest.contains('#')
+            {
+                named = true;
+                let after = rest.strip_prefix(self.pull_request);
+                if after.is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit())) {
+                    return true;
+                }
+            }
+        }
+        !named && self.title_undone_by(message.lines().next().unwrap_or_default())
+    }
+
+    fn title_undone_by(&self, subject: &str) -> bool {
+        // A squash merge adds the pull request's number to its title; the revert may be named
+        // after the title without it.
+        let number = self.pull_request.rsplit_once('#').map_or("", |(_, n)| n);
+        let bare = self
+            .title
+            .strip_suffix(&format!(" (#{number})"))
+            .unwrap_or(self.title);
+        [self.title, bare].iter().any(|title| {
+            subject
+                .strip_prefix(&format!("Revert \"{title}\""))
+                // GitHub adds the number of the pull request that did the revert.
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(" (#"))
         })
+    }
 }
 
 /// A folder name for a branch, different for every branch: `_` becomes `__` and `/` becomes `_-`.
@@ -248,20 +273,31 @@ pub struct Revert {
 }
 
 impl SharedClone {
-    /// The commit on `origin/<base_ref>` that says it reverts `commit`: by its hash (`git revert`),
-    /// by its pull request (`owner/repo#7`, what GitHub's button writes) or by its title. A change
-    /// undone by hand without saying so is not found.
+    /// The commit on `origin/<base_ref>` that says it undoes a merged change: `merge` is the commit
+    /// it was merged as, `work` the one it was made as, and `pull_request` is `owner/repo#7`. A
+    /// change undone by hand without saying so is not found.
     pub fn find_revert(
         &self,
         base_ref: &str,
-        commit: &str,
+        merge: &str,
+        work: Option<&str>,
         pull_request: &str,
     ) -> Result<Option<Revert>, GitError> {
-        let valid = commit.len() >= 40 && commit.chars().all(|c| c.is_ascii_hexdigit());
+        let valid = merge.len() >= 40 && merge.chars().all(|c| c.is_ascii_hexdigit());
         if !valid {
-            return Err(GitError::Invalid(format!("{commit:?} is not a commit")));
+            return Err(GitError::Invalid(format!("{merge:?} is not a commit")));
         }
-        let title = git(&self.path, &["show", "-s", "--format=%s", commit])?;
+        let show = ["show", "-s", "--format=%s", merge];
+        if git(&self.path, &show).is_err() {
+            // Merged into a branch that was deleted before we ever fetched it.
+            git(&self.path, &["fetch", "--no-tags", "origin", merge])?;
+        }
+        let title = git(&self.path, &show)?;
+        let merged = Merged {
+            commits: [Some(merge), work].into_iter().flatten().collect(),
+            pull_request,
+            title: &title,
+        };
         // A base branch that is gone was merged somewhere: the default branch is the best guess.
         let mut tip = format!("origin/{base_ref}");
         if git(&self.path, &["rev-parse", "--verify", "--quiet", &tip]).is_err() {
@@ -276,7 +312,7 @@ impl SharedClone {
                 "--extended-regexp",
                 "--grep=^(Revert|This reverts commit|Reverts) ",
                 "--format=%H%x1f%ct%x1f%B%x1e",
-                &format!("{commit}..{tip}"),
+                &format!("{merge}..{tip}"),
             ],
         )?;
         for entry in log.split('\u{1e}') {
@@ -285,7 +321,7 @@ impl SharedClone {
             else {
                 continue;
             };
-            if says_it_reverts(message, commit, pull_request, &title) {
+            if merged.undone_by(message) {
                 return Ok(Some(Revert {
                     commit: hash.to_string(),
                     at: at.parse().unwrap_or_default(),
@@ -1179,15 +1215,34 @@ mod tests {
 
     #[test]
     fn a_revert_is_found_by_hash_number_or_title_and_nothing_else_is() {
-        let says = |message: &str| says_it_reverts(message, "abc123", "o/r#7", "fix: a (#7)");
-        assert!(says("Undo\n\nThis reverts commit abc123."));
-        assert!(says("Revert it\n\nReverts o/r#7"));
-        assert!(says("Revert \"fix: a (#7)\" (#9)"));
-        assert!(says("Revert \"fix: a\" (#9)"));
-        assert!(!says("Revert it\n\nReverts o/r#71"));
-        assert!(!says("Revert \"fix: b (#8)\""));
-        assert!(!says("Revert \"Revert \"fix: a (#7)\"\""));
-        assert!(!says("docs: This reverts commit abc123 is what git writes"));
+        let merged = Merged {
+            commits: vec!["abc12345", "def67890"],
+            pull_request: "o/r#7",
+            title: "fix: a (#7)",
+        };
+        for message in [
+            "Undo\n\nThis reverts commit abc12345.",
+            // The work itself, under a merge commit; and a shortened hash.
+            "Undo\n\nThis reverts commit def67890.",
+            "Undo\n\nThis reverts commit abc1234 (fix: a, 2026-12-20).",
+            "Revert it\n\nReverts o/r#7",
+            "Revert \"fix: a (#7)\" (#9)",
+            "Revert \"fix: a\" (#9)",
+        ] {
+            assert!(merged.undone_by(message), "{message}");
+        }
+        for message in [
+            "Revert it\n\nReverts o/r#71",
+            "Revert \"fix: b (#8)\"",
+            "Revert \"Revert \"fix: a (#7)\"\"",
+            "docs: This reverts commit abc12345 is what git writes",
+            "Undo\n\nThis reverts commit abc1.",
+            // Another change with the same title.
+            "Revert \"fix: a\" (#9)\n\nReverts o/r#8",
+            "Revert \"fix: a\"\n\nThis reverts commit 99999999.",
+        ] {
+            assert!(!merged.undone_by(message), "{message}");
+        }
 
         let f = setup("revert");
         let work = f.root.join("seed");
@@ -1200,18 +1255,27 @@ mod tests {
         std::fs::write(work.join("a.txt"), "two\n").unwrap();
         let merged = commit(&["commit", "-qam", "fix: a"]);
         let clone = ensure_clone(&f.root, &url(&f)).unwrap();
-        assert_eq!(clone.find_revert("main", &merged, "o/r#7").unwrap(), None);
+        assert_eq!(
+            clone.find_revert("main", &merged, None, "o/r#7").unwrap(),
+            None
+        );
         let undone = commit(&["revert", "--no-edit", &merged]);
         let clone = ensure_clone(&f.root, &url(&f)).unwrap();
         let found = clone
-            .find_revert("main", &merged, "o/r#7")
+            .find_revert("main", &merged, None, "o/r#7")
             .unwrap()
             .unwrap();
         assert_eq!(found.commit, undone);
         assert!(found.at > 1_700_000_000);
-        assert!(clone.find_revert("main", "--output=x", "o/r#7").is_err());
+        assert!(
+            clone
+                .find_revert("main", "--output=x", None, "o/r#7")
+                .is_err()
+        );
         // The base branch was deleted after the merge: the default branch is read instead.
-        let gone = clone.find_revert("feature", &merged, "o/r#7").unwrap();
+        let gone = clone
+            .find_revert("feature", &merged, None, "o/r#7")
+            .unwrap();
         assert_eq!(gone.unwrap().commit, undone);
     }
 

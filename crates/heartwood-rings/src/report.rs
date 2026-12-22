@@ -19,6 +19,7 @@ pub struct RunSummary {
     pub outcome: Option<String>,
     /// The branch its work was committed on, if it got that far.
     pub branch: Option<String>,
+    pub commit: Option<String>,
     pub pr: Option<String>,
     pub attempts: u32,
     /// What the agent reported. See `cost_incomplete()`.
@@ -181,13 +182,21 @@ impl RunSummary {
                 self.attempts = *attempt;
                 self.agent_running = true;
             }
-            Event::Attempted { usage, stopped, .. } => {
+            Event::Attempted {
+                attempt,
+                usage,
+                ran,
+                stopped,
+                ..
+            } => {
                 self.agent_running = false;
                 match usage.as_ref().and_then(|u| u.cost_usd) {
                     Some(cost) => self.cost_usd += cost,
                     None => self.cost_unreported = true,
                 }
-                if stopped.is_some() {
+                if !ran {
+                    self.attempts = attempt.saturating_sub(1);
+                } else if stopped.is_some() {
                     self.first_try = Some(false);
                 }
             }
@@ -197,8 +206,14 @@ impl RunSummary {
                 let passed = !checks.is_empty() && checks.iter().all(|c| c.passed);
                 self.first_try = Some(passed && *attempt == 1);
             }
-            Event::Committed { branch, .. } => self.branch = Some(branch.clone()),
-            Event::Opened { pr } => self.pr = Some(pr.clone()),
+            Event::Committed { branch, commit } => {
+                self.branch = Some(branch.clone());
+                self.commit = Some(commit.clone());
+            }
+            Event::Opened { pr } => {
+                self.pr = Some(pr.clone());
+                self.closed = false;
+            }
             Event::Finished { outcome, .. } => {
                 self.outcome = Some(outcome.clone());
                 // An agent cut off right after declining did not fail its first try.
@@ -231,6 +246,7 @@ mod tests {
                 cost_usd: cost,
                 ..Usage::default()
             }),
+            ran: true,
             stopped: None,
             notes: String::new(),
         }
@@ -351,6 +367,19 @@ mod tests {
         assert_eq!(Report::new(&rings(events.clone())).cost_usd(), (0.5, true));
         events.push(("a", 4, attempted(2, Some(0.5))));
         assert_eq!(Report::new(&rings(events)).cost_usd(), (1.0, false));
+    }
+
+    #[test]
+    fn an_agent_that_could_not_be_started_is_not_an_attempt() {
+        let mut never = attempted(1, Some(0.0));
+        if let Event::Attempted { ran, stopped, .. } = &mut never {
+            *ran = false;
+            *stopped = Some("not installed".into());
+        }
+        let report = Report::new(&rings(vec![("a", 1, started(1)), ("a", 2, never)]));
+        assert_eq!(report.first_try(), (0, 0));
+        assert_eq!(report.cost_usd(), (0.0, false));
+        assert_eq!(report.runs[0].attempts, 0);
     }
 
     #[test]

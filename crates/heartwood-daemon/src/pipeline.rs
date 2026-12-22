@@ -634,6 +634,11 @@ fn run_agent(
 }
 
 fn attempted(attempt: u32, result: &Result<RunOutcome, AdapterError>) -> Event {
+    // Nothing ran, so nothing was spent. Any other failure may have cost something.
+    let ran = !matches!(
+        result,
+        Err(AdapterError::NotInstalled { .. } | AdapterError::Spawn { .. })
+    );
     let (usage, stopped, notes) = match result {
         Ok(outcome) => (
             Some(outcome.usage.clone()),
@@ -644,16 +649,12 @@ fn attempted(attempt: u32, result: &Result<RunOutcome, AdapterError>) -> Event {
             printable(&outcome.final_message),
         ),
         Err(error) => {
-            let never_ran = matches!(
-                error,
-                AdapterError::NotInstalled { .. } | AdapterError::Spawn { .. }
-            );
             let nothing = Usage {
                 cost_usd: Some(0.0),
                 ..Usage::default()
             };
             (
-                never_ran.then_some(nothing),
+                (!ran).then_some(nothing),
                 Some(error.to_string()),
                 String::new(),
             )
@@ -662,6 +663,7 @@ fn attempted(attempt: u32, result: &Result<RunOutcome, AdapterError>) -> Event {
     Event::Attempted {
         attempt,
         usage,
+        ran,
         stopped,
         notes,
     }
@@ -1510,7 +1512,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_request_opened_by_hand_is_counted_too() {
+    fn a_pull_request_opened_by_hand_is_counted_once() {
         let w = world("by-hand");
         let store = rings();
         let agent = EditingAgent::new(0.1, |_, dir| {
@@ -1519,6 +1521,10 @@ mod tests {
         let prs = FakePrOpener::default();
         *prs.fail_with.lock().unwrap() = Some("no network".into());
         let seed = seed_for(&w, "bh1", &["test", "-f", "done.txt"]);
+        // The first run's branch is deleted and the seed runs again: the pull request is the
+        // second one's.
+        run_seed(&seed, &agent, &prs, &store, &config(&w)).unwrap();
+        git(&w.origin, &["branch", "-D", "heartwood/bh1"]);
         run_seed(&seed, &agent, &prs, &store, &config(&w)).unwrap();
         // A run that never committed anything has no pull request to look for.
         let nothing = EditingAgent::new(0.1, |_, _| {});
@@ -1527,8 +1533,8 @@ mod tests {
         let forge = Forge(Mutex::new(PrState::Open));
         sync(&store, &forge, &config(&w).work_root).unwrap();
         let runs = Report::new(&store.all().unwrap()).runs;
-        assert_eq!(runs[0].pr.as_deref(), Some("https://github.com/o/r/pull/8"));
-        assert_eq!(runs[1].pr, None);
+        let found: Vec<_> = runs.iter().map(|r| r.pr.as_deref()).collect();
+        assert_eq!(found, [None, Some("https://github.com/o/r/pull/8"), None]);
     }
 
     #[test]
@@ -1631,9 +1637,21 @@ mod tests {
     /// Answers with a fixed state, and finds one pull request by its branch.
     struct Forge(Mutex<PrState>);
     impl PrWatcher for Forge {
-        fn find(&self, _: &str, branch: &str, since: i64) -> Result<Option<String>, PrError> {
-            assert!(branch.starts_with("heartwood/") && since > 0);
-            Ok(Some("https://github.com/o/r/pull/8".into()))
+        fn find(
+            &self,
+            _: &str,
+            branch: &str,
+            period: std::ops::Range<i64>,
+        ) -> Result<Option<String>, PrError> {
+            assert!(branch.starts_with("heartwood/"));
+            let now = i64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            );
+            let opened_in_period = period.contains(&now.unwrap());
+            Ok(opened_in_period.then(|| "https://github.com/o/r/pull/8".into()))
         }
         fn state(&self, _: &str) -> Result<PrState, PrError> {
             Ok(self.0.lock().unwrap().clone())
@@ -1668,7 +1686,10 @@ mod tests {
         *forge.0.lock().unwrap() = PrState::Closed { at_ms: 1 };
         assert_eq!(state(), "closed without merging");
         *forge.0.lock().unwrap() = PrState::Open;
+        // Another one was opened from the same branch: that is the one to follow now.
         assert_eq!(state(), "pull request opened");
+        let replaced = Report::new(&store.all().unwrap()).runs[0].pr.clone();
+        assert_eq!(replaced.unwrap(), "https://github.com/o/r/pull/8");
 
         let dir = w.root.join("merge");
         git(

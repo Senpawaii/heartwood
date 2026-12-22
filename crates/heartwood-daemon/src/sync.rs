@@ -18,8 +18,15 @@ pub fn sync(
     let mut problems = Vec::new();
     // One fetch per repository, however many runs it has.
     let mut clones: HashMap<String, Result<SharedClone, String>> = HashMap::new();
-    for run in Report::new(&store.all()?).runs {
-        let url = match find_pr(store, prs, &run)? {
+    let runs = Report::new(&store.all()?).runs;
+    for (at, run) in runs.iter().enumerate() {
+        // A seed runs again only once its old branch is gone, so whatever is opened from that
+        // branch after this belongs to the later run.
+        let until = runs[at + 1..]
+            .iter()
+            .find(|later| later.seed == run.seed && later.repo == run.repo)
+            .map_or(i64::MAX, |later| later.planted_ms);
+        let url = match find_pr(store, prs, run, until)? {
             Ok(Some(url)) => url,
             Ok(None) => continue,
             Err(problem) => {
@@ -27,7 +34,7 @@ pub fn sync(
                 continue;
             }
         };
-        let merge = match merge_commit(store, prs, &run, &url)? {
+        let merge = match merge_commit(store, prs, run, &url)? {
             Ok(Some(commit)) => commit,
             Ok(None) => continue,
             Err(problem) => {
@@ -41,7 +48,7 @@ pub fn sync(
         let clone = clones.entry(run.repo.clone()).or_insert_with(|| {
             heartwood_git::ensure_clone(work_root, &run.repo).map_err(|e| e.to_string())
         });
-        match find_revert(clone, &run, &url, &merge) {
+        match find_revert(clone, run, &url, &merge) {
             Ok(Some(event)) => store.record(&run.run, &event)?,
             Ok(None) => {}
             Err(problem) => problems.push(format!(
@@ -53,23 +60,31 @@ pub fn sync(
     Ok(problems)
 }
 
-/// The run's pull request. If the run could not open it, someone may have, from its branch.
+/// The run's pull request. If the run could not open it, or it was closed, someone may have opened
+/// one from its branch.
 fn find_pr(
     store: &RingStore,
     prs: &dyn PrWatcher,
     run: &RunSummary,
+    until_ms: i64,
 ) -> Result<Result<Option<String>, String>, RingError> {
-    let (None, Some(branch)) = (&run.pr, &run.branch) else {
-        return Ok(Ok(run.pr.clone()));
+    let Some(branch) = &run.branch else {
+        return Ok(Ok(None));
     };
-    Ok(match prs.find(&run.repo, branch, run.planted_ms) {
-        Ok(Some(pr)) => {
-            store.record(&run.run, &Event::Opened { pr: pr.clone() })?;
-            Ok(Some(pr))
-        }
-        Ok(None) => Ok(None),
-        Err(error) => Err(error.to_string()),
-    })
+    let settled = run.merged_ms.is_some() || !run.closed;
+    if run.pr.is_some() && settled {
+        return Ok(Ok(run.pr.clone()));
+    }
+    Ok(
+        match prs.find(&run.repo, branch, run.planted_ms..until_ms) {
+            Ok(Some(pr)) if run.pr.as_ref() != Some(&pr) => {
+                store.record(&run.run, &Event::Opened { pr: pr.clone() })?;
+                Ok(Some(pr))
+            }
+            Ok(found) => Ok(found.or_else(|| run.pr.clone())),
+            Err(error) => Err(error.to_string()),
+        },
+    )
 }
 
 /// The commit the run was merged as, if it was. Asks the forge unless that is already recorded.
@@ -118,7 +133,12 @@ fn find_revert(
     let (owner, repo, number) =
         pull_request_parts(url).ok_or_else(|| format!("{url} is not a pull request"))?;
     let found = clone
-        .find_revert(&run.base, merge, &format!("{owner}/{repo}#{number}"))
+        .find_revert(
+            &run.base,
+            merge,
+            run.commit.as_deref(),
+            &format!("{owner}/{repo}#{number}"),
+        )
         .map_err(|e| e.to_string())?;
     Ok(found.map(|revert| Event::Reverted {
         at_ms: revert.at * 1000,

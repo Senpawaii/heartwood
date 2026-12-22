@@ -172,6 +172,28 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// One line per event as an earlier version wrote it. Add lines; never change one: a record
+    /// that cannot be read any more is lost history.
+    #[test]
+    fn rings_from_earlier_versions_can_still_be_read() {
+        for old in [
+            r#"{"kind":"planted","seed":{"id":"a","goal":"g","done_when":[{"name":"t","argv":["true"],"before":"fails"}],"constraints":[],"repo":{"url":"https://github.com/o/r","base_ref":"main"},"autonomy":"verified-pr","budget":{"max_cost_usd":1.0,"max_turns":9},"agent":{"model":"opus","effort":"medium"},"pr_title":null}}"#,
+            r#"{"kind":"tried","checks":[{"name":"t","before":"fails","passed":false,"outcome":"FAILED","duration_ms":1,"output":""}],"problem":null}"#,
+            r#"{"kind":"started","attempt":1,"adapter":"claude-code","agent":{"model":"opus","effort":"medium"}}"#,
+            r#"{"kind":"attempted","attempt":1,"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_tokens":1,"cache_read_tokens":1,"cost_usd":0.1,"duration_ms":1},"stopped":null,"notes":""}"#,
+            r#"{"kind":"checked","attempt":1,"checks":[],"files":["a"]}"#,
+            r#"{"kind":"committed","branch":"heartwood/a","commit":"c"}"#,
+            r#"{"kind":"opened","pr":"https://github.com/o/r/pull/1"}"#,
+            r#"{"kind":"finished","outcome":"pull request opened","detail":""}"#,
+            r#"{"kind":"merged","at_ms":1,"commit":"c"}"#,
+            r#"{"kind":"closed","at_ms":1}"#,
+            r#"{"kind":"reopened"}"#,
+            r#"{"kind":"reverted","at_ms":1,"commit":"c"}"#,
+        ] {
+            serde_json::from_str::<Event>(old).unwrap_or_else(|e| panic!("{e}: {old}"));
+        }
+    }
+
     #[test]
     fn the_database_itself_refuses_to_change_or_delete_a_ring() {
         let store = RingStore::in_memory().unwrap();
