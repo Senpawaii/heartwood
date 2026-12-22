@@ -316,8 +316,12 @@ fn full_diff(path: &Path, base: &str) -> Result<String, GitError> {
         let content = git(path, &["show", &format!(":{name}")])
             .or_else(|_| git(path, &["show", &format!("{base}:{name}")]))?;
         // Bytes that are not text come back as U+FFFD.
-        let odd = content.chars().filter(|c| *c == '\u{fffd}').count();
-        if odd * 20 > content.chars().count() {
+        let odd = content
+            .chars()
+            .filter(|c| *c == '\u{fffd}' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+            .count();
+        // A few in a short file prove nothing.
+        if odd > 8 && odd * 20 > content.chars().count() {
             binary.push(name);
         }
     }
@@ -330,7 +334,10 @@ fn full_diff(path: &Path, base: &str) -> Result<String, GitError> {
     args.extend(excluded.iter().map(String::as_str));
     let mut diff = git(path, &args)?;
     for name in binary {
-        let _ = write!(diff, "\nBinary file changed, content not shown: {name:?}");
+        let _ = write!(
+            diff,
+            "\nBinary file changed, content not shown (read it if it should be text): {name:?}"
+        );
     }
     Ok(diff)
 }
@@ -1487,7 +1494,7 @@ mod tests {
         assert!(
             snapshot
                 .diff
-                .contains(r#"content not shown: "odd [name].png""#)
+                .contains(r#"should be text): "odd [name].png""#)
         );
         assert!(!snapshot.diff.contains('\u{fffd}'), "{}", snapshot.diff);
         other.head().unwrap();

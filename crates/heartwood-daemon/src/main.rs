@@ -86,20 +86,23 @@ fn eval(set: &str, work_root: &str, agent: &[String]) -> ExitCode {
                 used.effort
                     .map_or("default", heartwood_core::Effort::as_str)
             );
-            // Comparing descriptions is easy work, and there is one comparison per case.
-            let judge = ClaudeCodeAdapter::read_only().with_default_model("haiku");
+            // Compared on 32 real answers: Sonnet agreed with Opus on all but one, Haiku changed its
+            // mind from one try to the next.
+            let judge = ClaudeCodeAdapter::read_only().with_default_model("sonnet");
             let results = run_eval(&cases, folder, &work_root, &verifier, &choice, &judge)
                 .map_err(|e| e.to_string())?;
-            let file = work_root.join(format!("eval-{}.json", std::process::id()));
-            let text = serde_json::to_string_pretty(&results).map_err(|e| e.to_string())?;
-            std::fs::write(&file, text).map_err(|e| e.to_string())?;
-            // After the file, and not `print!`: the answers are paid for, and must not be lost
-            // because nobody reads this any more.
-            let _ = write!(
-                std::io::stdout(),
-                "{results}full answers  {}\n",
-                file.display()
-            );
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let file = work_root.join(format!("eval-{}.json", now.as_millis()));
+            let saved = serde_json::to_string_pretty(&results)
+                .map_err(|e| e.to_string())
+                .and_then(|text| std::fs::write(&file, text).map_err(|e| e.to_string()));
+            // Shown whether or not that worked, and not with `print!`, which panics when nobody
+            // reads it any more: the answers are paid for.
+            let _ = write!(std::io::stdout(), "{results}");
+            saved.map_err(|e| format!("could not save the full answers: {e}"))?;
+            let _ = writeln!(std::io::stdout(), "full answers  {}", file.display());
             Ok(())
         });
     match result {

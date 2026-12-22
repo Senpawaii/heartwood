@@ -107,14 +107,20 @@ pub fn verify(
         }
     }
     // It may name files by where it found them, on this machine.
-    let here = format!("{}/", change.files.display());
-    for finding in &mut worst.findings {
-        for text in [
-            &mut finding.file,
-            &mut finding.summary,
-            &mut finding.scenario,
-        ] {
-            *text = text.replace(&here, "");
+    let real = change.files.canonicalize().unwrap_or_default();
+    for place in [change.files, real.as_path()] {
+        let place = place.display().to_string();
+        if place.len() < 2 {
+            continue;
+        }
+        for finding in &mut worst.findings {
+            for text in [
+                &mut finding.file,
+                &mut finding.summary,
+                &mut finding.scenario,
+            ] {
+                *text = text.replace(&format!("{place}/"), "").replace(&place, ".");
+            }
         }
     }
     worst

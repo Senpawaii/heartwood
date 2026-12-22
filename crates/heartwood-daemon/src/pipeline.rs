@@ -631,6 +631,16 @@ fn second_opinion(
             Opinion::inconclusive(error.to_string(), Some(nothing))
         }
     };
+    let mut opinion = opinion;
+    for finding in &mut opinion.findings {
+        for text in [
+            &mut finding.file,
+            &mut finding.summary,
+            &mut finding.scenario,
+        ] {
+            *text = printable(text);
+        }
+    }
     log.record(&Event::Verified {
         adapter: verifier.id().into(),
         agent: verifier.resolve(&choice),
@@ -666,15 +676,26 @@ fn opinion_comment(opinion: &Opinion) -> String {
     text
 }
 
+/// Findings shown, and characters of each. Together less than `printable` lets through, so that
+/// nothing is cut without saying so.
+const FINDINGS_SHOWN: usize = 5;
+const FINDING_CHARS: usize = 700;
+
 fn describe_opinion(opinion: &Opinion) -> String {
     let mut text = opinion.reason.clone();
-    for finding in &opinion.findings {
+    for finding in opinion.findings.iter().take(FINDINGS_SHOWN) {
         let line = finding.line.map_or(String::new(), |n| format!(":{n}"));
-        let _ = write!(
-            text,
-            "\n- {}{line}: {}\n  {}\n",
+        let whole = format!(
+            "{}{line}: {}\n  {}",
             finding.file, finding.summary, finding.scenario
         );
+        let shown: String = whole.chars().take(FINDING_CHARS).collect();
+        let cut = if shown.len() < whole.len() { "…" } else { "" };
+        let _ = write!(text, "\n- {shown}{cut}\n");
+    }
+    let more = opinion.findings.len().saturating_sub(FINDINGS_SHOWN);
+    if more > 0 {
+        let _ = write!(text, "\n{more} more in the record of the run.\n");
     }
     text
 }
@@ -1787,6 +1808,20 @@ mod tests {
             // The author's own account would steer it.
             assert!(!prompt.contains("left alone"), "{prompt}");
         }
+    }
+
+    #[test]
+    fn a_long_opinion_says_what_it_leaves_out() {
+        let finding = heartwood_core::Finding {
+            summary: "x".repeat(2000),
+            ..Default::default()
+        };
+        let mut opinion = Opinion::inconclusive("", None);
+        opinion.verdict = Verdict::Fail;
+        opinion.findings = vec![finding; 7];
+        let text = opinion_comment(&opinion);
+        assert_eq!(text.matches('…').count(), 5);
+        assert!(text.contains("2 more in the record"), "{text}");
     }
 
     #[test]
