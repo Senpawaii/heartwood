@@ -302,7 +302,13 @@ fn baseline(
         )));
     }
     let mut problems = Vec::new();
-    for check in &seed.done_when {
+    // Goal checks last. They are expected to stop halfway here, which must not disturb the others;
+    // and if the output of the others is enough to make one pass, it proves nothing.
+    let (others, goal): (Vec<_>, Vec<_>) = seed
+        .done_when
+        .iter()
+        .partition(|check| check.before == Before::Passes);
+    for check in others.into_iter().chain(goal) {
         let report = run_gate(
             std::slice::from_ref(check),
             &tree.path,
@@ -315,7 +321,7 @@ fn baseline(
             && !check
                 .argv
                 .first()
-                .is_some_and(|program| could_be_created(&tree.path, program));
+                .is_some_and(|program| could_be_created(tree, program));
         let problem = match (check.before, &result.outcome) {
             (Before::Passes, CheckOutcome::Passed) => None,
             (Before::Passes, outcome) => Some(format!(
@@ -323,7 +329,7 @@ fn baseline(
                 check.name
             )),
             (Before::Fails, CheckOutcome::Passed) => Some(format!(
-                "check {:?} already passes before any change: the goal is already met, or the check does not test it",
+                "check {:?} already passes before any change, once the other checks have run: the goal is already met, or the check does not test it",
                 check.name
             )),
             (Before::Fails, outcome) if missing_program => Some(format!(
@@ -349,31 +355,6 @@ fn baseline(
             }
             Err(error) => return Err(error.into()),
         }
-        // A goal check is expected to stop halfway here, and what it had written by then must not
-        // fail the checks after it.
-        if check.before == Before::Fails {
-            tree.restore_outside(&[])?;
-        }
-    }
-    // The other checks leave git-ignored output behind (a build, a cache). If that alone makes a
-    // goal check pass, it would pass on the agent's second attempt whatever the agent did.
-    if problems.is_empty() {
-        let goal: Vec<_> = seed
-            .done_when
-            .iter()
-            .filter(|c| c.before == Before::Fails)
-            .cloned()
-            .collect();
-        tree.restore_outside(&[])?;
-        let again = run_gate(&goal, &tree.path, config.check_timeout);
-        for result in &again.results {
-            if result.outcome == CheckOutcome::Passed {
-                problems.push(format!(
-                    "check {:?} passes once the other checks have run, without any work: list it after the check that produces what it reads, or make it test the goal",
-                    result.name
-                ));
-            }
-        }
     }
     if problems.is_empty() {
         if !proves_goal(seed) {
@@ -385,12 +366,14 @@ fn baseline(
 }
 
 /// Whether the program is a path inside the repository that does not exist yet, so that adding it
-/// may be the goal. One that exists and still cannot start (its interpreter is missing) is not.
-fn could_be_created(workdir: &Path, program: &str) -> bool {
+/// may be the goal. One that exists and still cannot start (its interpreter is missing) is not,
+/// nor is a git-ignored one: that is installed or built, not written.
+fn could_be_created(tree: &heartwood_git::Worktree, program: &str) -> bool {
     program.contains('/')
         && !program.starts_with('/')
         && !program.contains("..")
-        && !workdir.join(program).exists()
+        && !tree.path.join(program).exists()
+        && !tree.is_ignored(program)
 }
 
 const NO_PROOF: &str = "No check failed before the work, so the checks show that nothing broke, not that the goal was met.";
@@ -851,6 +834,7 @@ mod tests {
     fn add_to_origin(w: &World, name: &str, content: &str) {
         use std::os::unix::fs::PermissionsExt;
         let dir = w.root.join("add-file");
+        let _ = std::fs::remove_dir_all(&dir);
         git(
             &w.root,
             &["clone", "-q", w.origin.to_str().unwrap(), "add-file"],
@@ -1144,6 +1128,7 @@ mod tests {
     fn a_goal_check_that_already_passes_or_cannot_run_stops_before_the_agent_is_paid() {
         let w = world("vacuous");
         add_to_origin(&w, "broken.sh", "#!/no/such/shell\n");
+        add_to_origin(&w, ".gitignore", "node_modules/\n");
         let agent = EditingAgent::new(0.1, |_, _| {});
         for (id, argv, expected) in [
             ("va1", vec!["test", "-d", "."], "already passes"),
@@ -1151,6 +1136,7 @@ mod tests {
             ("va3", vec!["/no/such/tool"], "install its program"),
             // In the repository, but the program that should run it is not installed.
             ("va4", vec!["./broken.sh"], "install its program"),
+            ("va5", vec!["node_modules/.bin/tool"], "install its program"),
         ] {
             let seed = seed_for(&w, id, &argv);
             let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
@@ -1199,7 +1185,7 @@ mod tests {
         });
         let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
         assert!(
-            matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains("without any work")),
+            matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains("once the other checks have run")),
             "{:?}",
             run.outcome
         );
@@ -1207,15 +1193,28 @@ mod tests {
     }
 
     #[test]
-    fn half_finished_output_of_a_goal_check_does_not_fail_the_checks_after_it() {
+    fn a_goal_check_that_stops_halfway_does_not_disturb_the_other_checks() {
         let w = world("halfway");
+        add_to_origin(&w, ".gitignore", "cache/\n");
         let agent = EditingAgent::new(0.1, |_, _| {});
-        let mut seed = seed_for(&w, "hw1", &["sh", "-c", "echo x > half.txt; exit 1"]);
-        seed.done_when.push(Check {
-            name: "nothing half finished".into(),
-            argv: ["test", "!", "-e", "half.txt"].map(String::from).to_vec(),
+        let step = |name: &str, script: &str| Check {
+            name: name.into(),
+            argv: ["sh", "-c", script].map(String::from).to_vec(),
             before: Before::Passes,
-        });
+        };
+        let mut seed = seed_for(&w, "hw1", &["true"]);
+        seed.done_when = vec![
+            step("build", "echo x > built.txt"),
+            step(
+                "goal",
+                "mkdir -p cache; echo x > cache/half; echo x > half.txt; exit 1",
+            ),
+            step(
+                "uses the build",
+                "test -e built.txt && ! test -e half.txt && ! test -e cache/half",
+            ),
+        ];
+        seed.done_when[1].before = Before::Fails;
         let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
         assert_eq!(run.outcome, Outcome::NoChanges, "{:?}", run.log);
     }

@@ -375,7 +375,15 @@ impl Worktree {
         let url = git(&self.clone, &["remote", "get-url", "origin"])?;
         git(
             path,
-            &["clone", "--no-checkout", "--no-tags", "--", &source, "."],
+            &[
+                "clone",
+                "--no-hardlinks",
+                "--no-checkout",
+                "--no-tags",
+                "--",
+                &source,
+                ".",
+            ],
         )?;
         // `origin` must mean what it means in the worktree: a check may compare with origin/main.
         git(
@@ -432,6 +440,10 @@ impl Worktree {
             }
             Err(other) => Err(other),
         }
+    }
+
+    pub fn is_ignored(&self, path: &str) -> bool {
+        self.git(&["check-ignore", "--quiet", "--", path]).is_ok()
     }
 
     pub fn has_changes(&self) -> Result<bool, GitError> {
