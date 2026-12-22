@@ -198,6 +198,13 @@ pub struct Worktree {
     git_dir: PathBuf,
 }
 
+/// A folder name for a branch, different for every branch: `_` becomes `__` and `/` becomes `_-`.
+/// Only plain characters, because tools run inside this folder and some read its path as a URL:
+/// Node refuses to load any module from a path that contains `%2F`.
+fn folder_name(branch: &str) -> String {
+    branch.replace('_', "__").replace('/', "_-")
+}
+
 impl SharedClone {
     /// Creates `root/work/<branch>` on a new `branch` starting at `origin/<base_ref>`.
     /// Refuses to reuse an existing branch or directory: a leftover from an earlier run is
@@ -212,8 +219,7 @@ impl SharedClone {
         branch: &str,
         base_ref: &str,
     ) -> Result<Worktree, GitError> {
-        // A strict charset, so no two branch names can map to one directory ('%' is excluded
-        // because it is the escape for '/').
+        // A strict charset, so the folder name made from it is plain too (see `folder_name`).
         let plain = branch
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'));
@@ -261,17 +267,13 @@ impl SharedClone {
                 self.path.display()
             )));
         }
-        // Namespaced by repository, and `/` becomes `%2F` ('%' cannot occur in a valid branch name
-        // here), so no two repositories or branches can share a directory.
+        // Namespaced by repository, so no two repositories or branches can share a directory.
         let repo_name = self
             .path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let path = root
-            .join("work")
-            .join(repo_name)
-            .join(branch.replace('/', "%2F"));
+        let path = root.join("work").join(repo_name).join(folder_name(branch));
         if path.exists() {
             return Err(GitError::Invalid(format!(
                 "{} already exists: remove that worktree (git worktree remove) and delete its branch (git branch -D), or pick a new seed id",
@@ -980,6 +982,29 @@ mod tests {
         let first = ensure_clone(&f.root, &with_slash).unwrap();
         let again = ensure_clone(&f.root, &with_slash).unwrap();
         assert_eq!(first.path, again.path);
+    }
+
+    #[test]
+    fn folder_names_are_plain_and_never_shared_between_branches() {
+        let branches = [
+            "heartwood/a",
+            "heartwood-a",
+            "heartwood_a",
+            "heartwood_-a",
+            "heartwood__a",
+            "heartwood/_a",
+            "heartwood_/a",
+            "heartwood/-a",
+        ];
+        let names: std::collections::HashSet<_> = branches.iter().map(|b| folder_name(b)).collect();
+        assert_eq!(names.len(), branches.len(), "{names:?}");
+        for name in &names {
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+                "{name}"
+            );
+        }
     }
 
     #[test]
