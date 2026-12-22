@@ -566,12 +566,29 @@ fn declined(workdir: &Path) -> Option<String> {
     Some(printable(&String::from_utf8_lossy(&reason)))
 }
 
-/// Agent text made safe to show: bounded, and without control characters that could drive a
-/// terminal.
+/// False for control characters that could drive a terminal, and for invisible ones that change
+/// the reading direction or hide text. U+200C and U+200D stay: emoji and some languages need them.
+fn safe_to_show(c: char) -> bool {
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{61c}'
+                | '\u{200b}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+/// Agent text made safe to show: bounded, and without unsafe characters other than line breaks
+/// and tabs.
 fn printable(text: &str) -> String {
     text.trim()
         .chars()
-        .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
+        .filter(|&c| matches!(c, '\n' | '\t') || safe_to_show(c))
         .take(4000)
         .collect()
 }
@@ -631,7 +648,12 @@ fn pr_body(seed: &Seed, report: &GateReport, run: &SeedRun) -> String {
     let _ = write!(body, "\n## Changed files ({})\n\n", run.files.len());
     for file in run.files.iter().take(50) {
         // The agent chooses file names, so one must not be able to end the code span and add text.
-        let _ = writeln!(body, "- `{}`", file.replace(['`', '\n', '\r'], "?"));
+        let name: String = file
+            .replace(['`', '\n', '\r'], "?")
+            .chars()
+            .filter(|&c| safe_to_show(c))
+            .collect();
+        let _ = writeln!(body, "- `{name}`");
     }
     if !run.notes.trim().is_empty() {
         let _ = write!(
@@ -1085,6 +1107,25 @@ mod tests {
         run_seed(&seed_for(&w, "na1", &["true"]), &agent, &prs, &config(&w)).unwrap();
         let body = prs.opened.lock().unwrap()[0].1.body.clone();
         assert!(body.contains("- `done? @someone ?y`\n"), "{body}");
+    }
+
+    #[test]
+    fn hidden_direction_characters_are_removed() {
+        let hidden = "\u{61c}\u{200b}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\
+                      \u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{feff}";
+        let kept = "a\u{200c}b\u{200d}c";
+        let text = printable(&format!("x{hidden}{kept}\n\ty"));
+        assert_eq!(text, format!("x{kept}\n\ty"));
+
+        let w = world("hidden");
+        let name = format!("x{hidden}{kept}.txt");
+        let agent = EditingAgent::new(0.1, move |_, dir| {
+            std::fs::write(dir.join(&name), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        run_seed(&seed_for(&w, "hi1", &["true"]), &agent, &prs, &config(&w)).unwrap();
+        let body = prs.opened.lock().unwrap()[0].1.body.clone();
+        assert!(body.contains(&format!("- `x{kept}.txt`\n")), "{body:?}");
     }
 
     #[test]
