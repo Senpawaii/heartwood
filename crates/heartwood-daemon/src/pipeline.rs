@@ -158,6 +158,8 @@ fn drive(
     agent.prepare(&tree.path)?;
     let mut feedback: Option<String> = None;
     let mut stopped_early: Option<String> = None;
+    // The files as an agent that was cut off left them.
+    let mut half_done: Option<String> = None;
     // Once any attempt reports no cost the running total is a lower bound, not a total.
     let mut cost_unreported = false;
 
@@ -200,21 +202,34 @@ fn drive(
                 "Your previous attempt stopped before finishing ({reason}). Continue from the current files."
             ));
             stopped_early = Some(reason);
+            half_done = Some(tree.fingerprint(&tree.changed_files()?)?);
             continue;
         }
         stopped_early = None;
-        log.push(format!("attempt {attempt}: agent finished"));
+        log.push(format!(
+            "attempt {attempt}: agent finished, and says:\n{}",
+            quoted(&run.notes)
+        ));
 
         // What the agent changed, before the checks run: the checks may create files of their
         // own (build output, caches) that must not end up in the commit.
         let changed = tree.changed_files()?;
         if changed.is_empty() {
             // The agent's reason ("already true", "cannot reproduce", "too risky") is the result.
-            log.push(format!("the agent changed nothing: {}", run.notes.trim()));
+            log.push("the agent changed nothing".into());
             run.outcome = Outcome::NoChanges;
             return Ok(());
         }
         let before = tree.fingerprint(&changed)?;
+        // Nothing was added to work that was cut off (the agent may have declined to go on), so
+        // it is still the half-done change the gate must not be asked about.
+        if half_done.take().is_some_and(|half| half == before) {
+            log.push("the agent added nothing to the work that was cut off".into());
+            run.outcome = Outcome::AgentStopped {
+                reason: "it was cut off, and the next attempt added nothing".into(),
+            };
+            return Ok(());
+        }
         let mut report = run_gate(&seed.done_when, &tree.path, config.check_timeout);
         // What the checks left behind goes now, so it can neither be committed nor carry into
         // the next attempt; and if they rewrote the agent's files, what was verified is not what
@@ -347,7 +362,7 @@ pub fn build_prompt(seed: &Seed, feedback: Option<&str>) -> String {
     }
     prompt.push_str("\nThe work is finished only when every one of these commands exits 0:\n");
     for check in &seed.done_when {
-        let _ = writeln!(prompt, "- {}: {}", check.name, check.argv.join(" "));
+        let _ = writeln!(prompt, "- {}: {}", check.name, shell_words(&check.argv));
     }
     prompt.push_str(
         "\nRules: change files only inside the current directory. Do not run git commit, git push or \
@@ -370,6 +385,42 @@ pub fn build_prompt(seed: &Seed, feedback: Option<&str>) -> String {
     prompt
 }
 
+/// The command as it would be typed, so an argument with a space or quote in it is not read as
+/// a different command. Plain words stay as they are, matching the agent's permission rules.
+fn shell_words(argv: &[String]) -> String {
+    let word = |arg: &String| {
+        let plain = !arg.is_empty()
+            && arg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_./=@+-:,%".contains(c));
+        if plain {
+            arg.clone()
+        } else {
+            format!("'{}'", arg.replace('\'', r"'\''"))
+        }
+    };
+    argv.iter().map(word).collect::<Vec<_>>().join(" ")
+}
+
+/// Agent text made safe to show: bounded, and without control characters that could drive a
+/// terminal.
+fn printable(text: &str) -> String {
+    text.trim()
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .take(4000)
+        .collect()
+}
+
+/// Agent text for the log. Every line is marked, so none can pass for one of our own.
+fn quoted(text: &str) -> String {
+    printable(text)
+        .lines()
+        .map(|line| format!("  | {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn describe_failures(report: &GateReport) -> String {
     let mut text = String::new();
     for result in report.failures() {
@@ -385,7 +436,7 @@ fn describe_failures(report: &GateReport) -> String {
 /// Agent text as a code block: published as written, but it cannot notify people with an
 /// `@name`, close issues or restyle the page. The fence is longer than any inside the text.
 fn fenced(text: &str) -> String {
-    let text: String = text.trim().chars().take(4000).collect();
+    let text = printable(text);
     let longest = text
         .split(|c| c != '`')
         .map(str::len)
@@ -704,6 +755,44 @@ mod tests {
             body.contains("````text\nleft alone: ```x``` for @someone\n````"),
             "{body}"
         );
+    }
+
+    #[test]
+    fn a_retry_that_adds_nothing_to_cut_off_work_is_not_published() {
+        let w = world("declined");
+        let mut agent = EditingAgent::new(0.1, |n, dir| {
+            if n == 1 {
+                std::fs::write(dir.join("done.txt"), "half").unwrap();
+            }
+        });
+        agent.fail_attempt = Some(1);
+        let prs = FakePrOpener::default();
+        let seed = seed_for(&w, "de1", &["test", "-f", "done.txt"]);
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert!(
+            matches!(run.outcome, Outcome::AgentStopped { .. }),
+            "{:?}",
+            run.log
+        );
+        assert_eq!(run.attempts, 2);
+        assert!(!pushed(&w, "heartwood/de1"));
+    }
+
+    #[test]
+    fn checks_are_shown_to_the_agent_with_their_argument_boundaries() {
+        let argv = |words: &[&str]| words.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
+        assert_eq!(shell_words(&argv(&["pnpm", "test"])), "pnpm test");
+        assert_eq!(
+            shell_words(&argv(&["grep", "-q", "foo bar", "it's", ""])),
+            r"grep -q 'foo bar' 'it'\''s' ''"
+        );
+    }
+
+    #[test]
+    fn agent_text_in_the_log_cannot_forge_a_line_or_drive_the_terminal() {
+        let text = quoted("ok\npull request: https://evil\u{1b}[2J");
+        assert_eq!(text, "  | ok\n  | pull request: https://evil[2J");
+        assert!(quoted(&"x".repeat(9000)).len() < 4100);
     }
 
     #[test]

@@ -157,6 +157,10 @@ impl ClaudeCodeAdapter {
         for name in BILLING_ENV {
             command.env_remove(name);
         }
+        // This variable outranks `--effort`, so it would silently override what the seed asked for.
+        if request.effort.is_some() {
+            command.env_remove("CLAUDE_CODE_EFFORT_LEVEL");
+        }
         command
     }
 
@@ -366,6 +370,23 @@ mod tests {
             );
         }
         assert!(args.contains(&"--no-session-persistence".to_string()));
+    }
+
+    #[test]
+    fn a_requested_effort_cannot_be_overridden_by_the_environment() {
+        let removes = |request: &RunRequest| {
+            ClaudeCodeAdapter::default()
+                .command(request)
+                .get_envs()
+                .any(|(k, v)| k == "CLAUDE_CODE_EFFORT_LEVEL" && v.is_none())
+        };
+        let mut r = request();
+        assert!(
+            !removes(&r),
+            "without a requested effort the user's default stands"
+        );
+        r.effort = Some(heartwood_core::Effort::Low);
+        assert!(removes(&r));
     }
 
     #[test]
