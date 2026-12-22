@@ -4,7 +4,7 @@
 mod report;
 mod store;
 
-use heartwood_core::{AgentChoice, Before, Seed, Usage};
+use heartwood_core::{AgentChoice, Before, Finding, Seed, Usage, Verdict};
 use serde::{Deserialize, Serialize};
 
 pub use report::{Report, RunSummary};
@@ -62,6 +62,16 @@ pub enum Event {
     },
     /// The work passed and is committed on this branch. It is about to be pushed.
     Committed { branch: String, commit: String },
+    /// Another agent gave its opinion on the committed work.
+    Verified {
+        adapter: String,
+        agent: AgentChoice,
+        verdict: Verdict,
+        /// Why there is no verdict, if there is none.
+        reason: String,
+        findings: Vec<Finding>,
+        usage: Option<Usage>,
+    },
     /// The pull request exists, opened by the run or by hand from its branch.
     Opened { pr: String },
     /// The run ended.

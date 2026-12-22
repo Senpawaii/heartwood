@@ -19,6 +19,7 @@ heartwood-gate.workspace = true
 heartwood-git.workspace = true
 heartwood-proc.workspace = true
 heartwood-rings.workspace = true
+heartwood-verifier.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

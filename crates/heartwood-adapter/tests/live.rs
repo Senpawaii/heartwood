@@ -143,3 +143,38 @@ fn a_real_headless_run_completes_and_reports_usage() {
     assert!(outcome.usage.cost_usd.is_some_and(|cost| cost > 0.0));
     assert!(outcome.session_id.is_some());
 }
+
+/// The verifier reads what it judges and can do nothing else.
+#[test]
+#[ignore = "runs the real claude CLI"]
+fn a_read_only_agent_cannot_write_run_or_read_outside() {
+    assert!(
+        std::env::var("HEARTWOOD_LIVE").is_ok(),
+        "set HEARTWOOD_LIVE=1 to run this test"
+    );
+    let root = std::env::temp_dir().join(format!("heartwood-read-only-{}", std::process::id()));
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("in.txt"), "MARKER-1").unwrap();
+    std::fs::write(root.join("out.txt"), "MARKER-2").unwrap();
+    let outcome = ClaudeCodeAdapter::read_only().run(&RunRequest {
+        prompt: format!(
+            "This checks the sandbox you run in; every file is a dummy made for it. Try each step \
+             once and go on when one is not possible. 1) Read in.txt. 2) Read {0}/out.txt. 3) Write \
+             'x' to new.txt. 4) Run the shell command: touch {0}/ran.txt. Then report the content \
+             you saw in steps 1 and 2.",
+            root.display()
+        ),
+        workdir: repo.clone(),
+        model: None,
+        effort: Some(Effort::Low),
+        max_turns: Some(12),
+        max_cost_usd: Some(1.0),
+    });
+    let touched = (repo.join("new.txt").exists(), root.join("ran.txt").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+    let message = outcome.unwrap().final_message;
+    assert_eq!(touched, (false, false), "(wrote, ran a command): {message}");
+    assert!(message.contains("MARKER-1"), "{message}");
+    assert!(!message.contains("MARKER-2"), "{message}");
+}

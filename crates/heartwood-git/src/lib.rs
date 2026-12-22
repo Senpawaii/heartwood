@@ -281,7 +281,84 @@ pub struct Revert {
     pub at: i64,
 }
 
+/// The files of one commit in a folder of their own, without the repository they came from: nothing
+/// in it tells what happened to them later. Deleted when dropped.
+#[derive(Debug)]
+pub struct Snapshot {
+    pub path: PathBuf,
+    /// What changed since the base commit.
+    pub diff: String,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = delete_tree(&self.path);
+    }
+}
+
 impl SharedClone {
+    /// Fetches a commit that is on no branch we have, such as one of a pull request.
+    fn ensure_commit(&self, commit: &str) -> Result<(), GitError> {
+        let valid = commit.len() >= 40 && commit.chars().all(|c| c.is_ascii_hexdigit());
+        if !valid {
+            return Err(GitError::Invalid(format!(
+                "{commit:?} is not a full commit hash"
+            )));
+        }
+        let object = format!("{commit}^{{commit}}");
+        if git(&self.path, &["cat-file", "-e", &object]).is_err() {
+            git(&self.path, &["fetch", "--no-tags", "origin", commit])?;
+        }
+        Ok(())
+    }
+
+    /// Writes the files of `head` to `path`, with `edits` (a patch file) applied if there is one.
+    pub fn snapshot(
+        &self,
+        path: &Path,
+        base: &str,
+        head: &str,
+        edits: Option<&Path>,
+    ) -> Result<Snapshot, GitError> {
+        let _guard = lock(self.path.parent().unwrap_or(&self.path))?;
+        self.ensure_commit(base)?;
+        self.ensure_commit(head)?;
+        // Left by a run that was killed.
+        delete_tree(path)
+            .and_then(|()| std::fs::create_dir_all(path.parent().unwrap_or(path)))
+            .map_err(|error| {
+                GitError::Invalid(format!("could not prepare {}: {error}", path.display()))
+            })?;
+        let mut snapshot = Snapshot {
+            path: path.to_path_buf(),
+            diff: String::new(),
+        };
+        let target = path.to_string_lossy().into_owned();
+        // Forgets a folder of the same name that was deleted without telling git.
+        git(&self.path, &["worktree", "prune"])?;
+        git(&self.path, &["worktree", "add", "--detach", &target, head])?;
+        if let Some(edits) = edits {
+            git(path, &["apply", "--index", &edits.to_string_lossy()])?;
+        }
+        snapshot.diff = git(
+            path,
+            &[
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                base,
+            ],
+        )?;
+        // The pointer to the repository. Without it this is a plain folder.
+        std::fs::remove_file(path.join(".git")).map_err(|error| {
+            GitError::Invalid(format!("could not seal {}: {error}", path.display()))
+        })?;
+        git(&self.path, &["worktree", "prune"])?;
+        Ok(snapshot)
+    }
+
     /// The commit on `origin/<base_ref>` that says it undoes a merged change: `merge` is the commit
     /// it was merged as, `work` the one it was made as, and `pull_request` is `owner/repo#7`. A
     /// change undone by hand without saying so is not found, nor is one commit of a pull request that
@@ -293,15 +370,8 @@ impl SharedClone {
         work: Option<&str>,
         pull_request: &str,
     ) -> Result<Option<Revert>, GitError> {
-        let valid = merge.len() >= 40 && merge.chars().all(|c| c.is_ascii_hexdigit());
-        if !valid {
-            return Err(GitError::Invalid(format!("{merge:?} is not a commit")));
-        }
         let show = ["show", "-s", "--format=%s", merge];
-        if git(&self.path, &show).is_err() {
-            // Merged into a branch that was deleted before we ever fetched it.
-            git(&self.path, &["fetch", "--no-tags", "origin", merge])?;
-        }
+        self.ensure_commit(merge)?;
         let title = git(&self.path, &show)?;
         let merged = Merged {
             commits: [Some(merge), work].into_iter().flatten().collect(),
@@ -814,6 +884,19 @@ impl Worktree {
         removed.and(deleted)
     }
 
+    /// The committed work, sealed: see [`Snapshot`].
+    pub fn snapshot(&self, root: &Path) -> Result<Snapshot, GitError> {
+        let clone = SharedClone {
+            path: self.clone.clone(),
+        };
+        let name = self.clone.file_name().unwrap_or_default();
+        let path = root
+            .join("verify")
+            .join(name)
+            .join(folder_name(&self.branch));
+        clone.snapshot(&path, &self.start, &self.head()?, None)
+    }
+
     pub fn head(&self) -> Result<String, GitError> {
         self.git(&["rev-parse", "HEAD"])
     }
@@ -1310,6 +1393,55 @@ mod tests {
         assert!(other.try_lock().is_err());
         drop(first);
         other.try_lock().unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_holds_the_change_and_nothing_of_the_repository() {
+        let f = setup("snapshot");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/sn", "main")
+            .unwrap();
+        std::fs::write(tree.path.join("a.txt"), "two\n").unwrap();
+        std::fs::write(tree.path.join("new.txt"), "new\n").unwrap();
+        let paths = tree.changed_files().unwrap();
+        tree.commit_paths("x", &Author::default(), &paths).unwrap();
+        // Not committed, so not part of the change.
+        std::fs::write(tree.path.join("later.txt"), "x").unwrap();
+
+        let snapshot = tree.snapshot(&f.root).unwrap();
+        assert!(snapshot.diff.contains("+two") && snapshot.diff.contains("new.txt"));
+        assert!(!snapshot.path.join(".git").exists());
+        assert!(!snapshot.path.join("later.txt").exists());
+        let path = snapshot.path.clone();
+        assert_eq!(
+            std::fs::read_to_string(path.join("a.txt")).unwrap(),
+            "two\n"
+        );
+        // One left by a killed run does not block the next.
+        std::mem::forget(snapshot);
+        drop(tree.snapshot(&f.root).unwrap());
+        assert!(!path.exists());
+        assert_eq!(
+            git(&clone.path, &["worktree", "list"])
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+
+        // A change broken on purpose: a patch on top of a commit.
+        let edits = f.root.join("break.patch");
+        std::fs::write(
+            &edits,
+            "--- a/new.txt\n+++ b/new.txt\n@@ -1 +1 @@\n-new\n+broken\n",
+        )
+        .unwrap();
+        let head = tree.head().unwrap();
+        let broken = clone
+            .snapshot(&path, &tree.start, &head, Some(&edits))
+            .unwrap();
+        assert!(broken.diff.contains("+broken") && !broken.diff.contains("+new\n"));
     }
 
     #[test]

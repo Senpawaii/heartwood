@@ -1,0 +1,27 @@
+diff --git a/crates/heartwood-daemon/src/pipeline.rs b/crates/heartwood-daemon/src/pipeline.rs
+index 44c391d..fdf7340 100644
+--- a/crates/heartwood-daemon/src/pipeline.rs
++++ b/crates/heartwood-daemon/src/pipeline.rs
+@@ -648,12 +648,7 @@ fn pr_body(seed: &Seed, report: &GateReport, run: &SeedRun) -> String {
+     let _ = write!(body, "\n## Changed files ({})\n\n", run.files.len());
+     for file in run.files.iter().take(50) {
+         // The agent chooses file names, so one must not be able to end the code span and add text.
+-        let name: String = file
+-            .replace(['`', '\n', '\r'], "?")
+-            .chars()
+-            .filter(|&c| safe_to_show(c))
+-            .collect();
+-        let _ = writeln!(body, "- `{name}`");
++        let _ = writeln!(body, "- `{}`", file.replace(['`', '\n', '\r'], "?"));
+     }
+     if !run.notes.trim().is_empty() {
+         let _ = write!(
+@@ -1125,7 +1120,7 @@ mod tests {
+         let prs = FakePrOpener::default();
+         run_seed(&seed_for(&w, "hi1", &["true"]), &agent, &prs, &config(&w)).unwrap();
+         let body = prs.opened.lock().unwrap()[0].1.body.clone();
+-        assert!(body.contains(&format!("- `x{kept}.txt`\n")), "{body:?}");
++        assert!(body.contains(&format!("{kept}.txt`\n")), "{body:?}");
+     }
+ 
+     #[test]

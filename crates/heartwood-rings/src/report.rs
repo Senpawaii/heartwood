@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use heartwood_core::Verdict;
+
 use crate::{Event, Ring};
 
 /// One run, worked out from its rings.
@@ -26,8 +28,9 @@ pub struct RunSummary {
     pub cost_usd: f64,
     /// An attempt never said what it cost, so `cost_usd` is a lower bound.
     pub cost_unreported: bool,
-    /// An agent was started and its end is not on record: it is working, or was killed.
-    pub agent_running: bool,
+    /// The part of `cost_usd` that went to the second opinion.
+    pub verify_cost_usd: f64,
+    pub verdict: Option<Verdict>,
     /// Whether the first attempt passed the checks. `None` if no attempt got that far, or the agent
     /// declined.
     pub first_try: Option<bool>,
@@ -124,15 +127,27 @@ impl fmt::Display for Report {
             write!(f, ", ${each:.2} per merge")?;
         }
         writeln!(f)?;
+        let judged = || self.runs.iter().filter_map(|r| r.verdict);
+        if judged().count() > 0 {
+            let verify: f64 = self.runs.iter().map(|r| r.verify_cost_usd).sum();
+            writeln!(
+                f,
+                "verifier   {} of {} judged changes failed, ${verify:.2} of the cost",
+                judged().filter(|v| *v == Verdict::Fail).count(),
+                judged().count()
+            )?;
+        }
         for run in &self.runs {
             let bound = if run.cost_incomplete() { ">=" } else { "" };
             writeln!(
                 f,
-                "- {}: {}, {} attempt(s), {bound}${:.2}{}",
+                "- {}: {}, {} attempt(s), {bound}${:.2}{}{}",
                 run.run,
                 run.state(),
                 run.attempts,
                 run.cost_usd,
+                run.verdict
+                    .map_or(String::new(), |v| format!(", verifier: {}", v.as_str())),
                 run.pr
                     .as_deref()
                     .map_or(String::new(), |url| format!(", {url}"))
@@ -154,7 +169,8 @@ fn duration(ms: i64) -> String {
 impl RunSummary {
     /// Whether `cost_usd` is only a lower bound.
     pub fn cost_incomplete(&self) -> bool {
-        self.cost_unreported || self.agent_running
+        // Without an ending it is still working, or was killed with an agent running.
+        self.cost_unreported || (self.attempts > 0 && self.outcome.is_none())
     }
 
     /// Where the run stands now, in a word or two.
@@ -181,7 +197,6 @@ impl RunSummary {
             Event::Tried { .. } => {}
             Event::Started { attempt, .. } => {
                 self.attempts = *attempt;
-                self.agent_running = true;
             }
             Event::Attempted {
                 attempt,
@@ -190,7 +205,6 @@ impl RunSummary {
                 stopped,
                 ..
             } => {
-                self.agent_running = false;
                 match usage.as_ref().and_then(|u| u.cost_usd) {
                     Some(cost) => self.cost_usd += cost,
                     None => self.cost_unreported = true,
@@ -210,6 +224,16 @@ impl RunSummary {
             Event::Committed { branch, commit } => {
                 self.branch = Some(branch.clone());
                 self.commit = Some(commit.clone());
+            }
+            Event::Verified { verdict, usage, .. } => {
+                self.verdict = Some(*verdict);
+                match usage.as_ref().and_then(|u| u.cost_usd) {
+                    Some(cost) => {
+                        self.cost_usd += cost;
+                        self.verify_cost_usd += cost;
+                    }
+                    None => self.cost_unreported = true,
+                }
             }
             Event::Opened { pr } => {
                 self.pr = Some(pr.clone());
@@ -375,6 +399,16 @@ mod tests {
         ];
         assert_eq!(Report::new(&rings(events.clone())).cost_usd(), (0.5, true));
         events.push(("a", 4, attempted(2, Some(0.5))));
+        // Not over yet: the verifier may be at work.
+        assert_eq!(Report::new(&rings(events.clone())).cost_usd(), (1.0, true));
+        events.push((
+            "a",
+            5,
+            Event::Finished {
+                outcome: "checks failed".into(),
+                detail: String::new(),
+            },
+        ));
         assert_eq!(Report::new(&rings(events)).cost_usd(), (1.0, false));
     }
 
@@ -389,6 +423,32 @@ mod tests {
         assert_eq!(report.first_try(), (0, 0));
         assert_eq!(report.cost_usd(), (0.0, false));
         assert_eq!(report.runs[0].attempts, 0);
+    }
+
+    #[test]
+    fn the_second_opinion_is_part_of_the_cost_and_shown_apart() {
+        let opinion = Event::Verified {
+            adapter: "fake".into(),
+            agent: AgentChoice::default(),
+            verdict: Verdict::Fail,
+            reason: String::new(),
+            findings: vec![],
+            usage: Some(Usage {
+                cost_usd: Some(0.25),
+                ..Usage::default()
+            }),
+        };
+        let report = Report::new(&rings(vec![
+            ("a", 1, attempted(1, Some(0.5))),
+            ("a", 2, opinion),
+        ]));
+        assert_eq!(report.cost_usd(), (0.75, false));
+        let text = report.to_string();
+        assert!(
+            text.contains("1 of 1 judged changes failed, $0.25"),
+            "{text}"
+        );
+        assert!(text.contains("verifier: fail"), "{text}");
     }
 
     #[test]

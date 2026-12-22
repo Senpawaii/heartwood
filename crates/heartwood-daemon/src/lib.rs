@@ -1,3 +1,4 @@
+pub mod eval;
 pub mod pipeline;
 pub mod pr;
 pub mod sync;
