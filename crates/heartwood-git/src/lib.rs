@@ -236,11 +236,14 @@ impl Merged<'_> {
                 let end = rest
                     .find(|c: char| !c.is_ascii_digit())
                     .unwrap_or(rest.len());
-                named |= end > 0;
                 let (ours, number) = self.pull_request.split_once('#').unwrap_or_default();
-                if &rest[..end] == number && (repo.is_empty() || repo == ours) {
+                if &rest[..end] != number {
+                    named |= end > 0;
+                } else if repo.is_empty() || repo.eq_ignore_ascii_case(ours) {
                     return true;
                 }
+                // Our number under another name: the repository may have been renamed, so the
+                // title decides.
             }
         }
         !named && self.title_undone_by(message.lines().next().unwrap_or_default())
@@ -281,7 +284,8 @@ pub struct Revert {
 impl SharedClone {
     /// The commit on `origin/<base_ref>` that says it undoes a merged change: `merge` is the commit
     /// it was merged as, `work` the one it was made as, and `pull_request` is `owner/repo#7`. A
-    /// change undone by hand without saying so is not found.
+    /// change undone by hand without saying so is not found, nor is one commit of a pull request that
+    /// was merged by rebasing several.
     pub fn find_revert(
         &self,
         base_ref: &str,
@@ -304,23 +308,28 @@ impl SharedClone {
             pull_request,
             title: &title,
         };
-        // A base branch that is gone was merged somewhere: the default branch is the best guess.
-        let mut tip = format!("origin/{base_ref}");
-        if git(&self.path, &["rev-parse", "--verify", "--quiet", &tip]).is_err() {
-            tip = "origin/HEAD".into();
+        // The default branch too: a change is often undone there after its base was merged into it.
+        // Looked up again, because it may have been renamed since the clone was made.
+        let _ = git(&self.path, &["remote", "set-head", "origin", "--auto"]);
+        let mut tips = vec![format!("origin/{base_ref}"), "origin/HEAD".to_string()];
+        tips.retain(|tip| git(&self.path, &["rev-parse", "--verify", "--quiet", tip]).is_ok());
+        if tips.is_empty() {
+            return Err(GitError::Invalid(format!(
+                "neither {base_ref} nor a default branch exists on origin"
+            )));
         }
         // Only candidates are read in full, so a long history stays cheap.
-        let log = git(
-            &self.path,
-            &[
-                "log",
-                "--reverse",
-                "--extended-regexp",
-                "--grep=^(Revert|This reverts commit|Reverts) ",
-                "--format=%H%x1f%ct%x1f%B%x1e",
-                &format!("{merge}..{tip}"),
-            ],
-        )?;
+        let not_before = format!("^{merge}");
+        let mut args = vec![
+            "log",
+            "--reverse",
+            "--extended-regexp",
+            "--grep=^(Revert|This reverts commit|Reverts) ",
+            "--format=%H%x1f%ct%x1f%B%x1e",
+            &not_before,
+        ];
+        args.extend(tips.iter().map(String::as_str));
+        let log = git(&self.path, &args)?;
         for entry in log.split('\u{1e}') {
             let mut parts = entry.trim_start().splitn(3, '\u{1f}');
             let (Some(hash), Some(at), Some(message)) = (parts.next(), parts.next(), parts.next())
@@ -1233,6 +1242,8 @@ mod tests {
             "Undo\n\nThis reverts commit abc1234 (fix: a, 2026-12-20).",
             "Revert it\n\nReverts o/r#7",
             "Revert it\n\nReverts #7.",
+            "Revert it\n\nReverts O/R#7",
+            "Revert \"fix: a\" (#9)\n\nReverts o/renamed#7",
             "Revert \"fix: a\"\n\nReverts the change, see #9",
             "Revert \"fix: a (#7)\" (#9)",
             "Revert \"fix: a\" (#9)",
@@ -1281,7 +1292,9 @@ mod tests {
                 .find_revert("main", "--output=x", None, "o/r#7")
                 .is_err()
         );
-        // The base branch was deleted after the merge: the default branch is read instead.
+        // The base branch was deleted after the merge, and the default branch renamed.
+        git(&f.origin, &["branch", "-m", "main", "trunk"]).unwrap();
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
         let gone = clone
             .find_revert("feature", &merged, None, "o/r#7")
             .unwrap();

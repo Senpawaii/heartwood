@@ -58,7 +58,12 @@ pub fn sync(
 
 /// The same repository can be written in several ways.
 fn same_seed(a: &RunSummary, b: &RunSummary) -> bool {
-    let repo = |run: &RunSummary| github_slug(&run.repo).ok_or_else(|| run.repo.clone());
+    let repo = |run: &RunSummary| {
+        github_slug(&run.repo).map_or_else(
+            || run.repo.clone(),
+            |(owner, repo)| format!("{owner}/{repo}").to_lowercase(),
+        )
+    };
     a.seed == b.seed && repo(a) == repo(b)
 }
 
@@ -139,4 +144,22 @@ fn find_revert(
         at_ms: revert.at * 1000,
         commit: revert.commit,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_seed_is_the_same_however_its_repository_is_written() {
+        let run = |seed: &str, repo: &str| RunSummary {
+            seed: seed.into(),
+            repo: repo.into(),
+            ..RunSummary::default()
+        };
+        let a = run("a", "https://github.com/Acme/App");
+        assert!(same_seed(&a, &run("a", "git@github.com:acme/app.git")));
+        assert!(!same_seed(&a, &run("a", "https://github.com/acme/other")));
+        assert!(!same_seed(&a, &run("b", "https://github.com/Acme/App")));
+    }
 }
