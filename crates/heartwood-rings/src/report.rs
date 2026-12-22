@@ -129,14 +129,19 @@ impl fmt::Display for Report {
             write!(f, ", ${each:.2} per merge")?;
         }
         writeln!(f)?;
-        let judged = || self.runs.iter().filter_map(|r| r.verdict);
-        if judged().count() > 0 {
+        let verdicts = |wanted| {
+            self.runs
+                .iter()
+                .filter(|r| r.verdict == Some(wanted))
+                .count()
+        };
+        let (pass, fail) = (verdicts(Verdict::Pass), verdicts(Verdict::Fail));
+        let silent = verdicts(Verdict::Inconclusive);
+        if pass + fail + silent > 0 {
             let verify: f64 = self.runs.iter().map(|r| r.verify_cost_usd).sum();
             writeln!(
                 f,
-                "verifier   {} of {} judged changes failed, ${verify:.2} of the cost",
-                judged().filter(|v| *v == Verdict::Fail).count(),
-                judged().count()
+                "verifier   {pass} passed, {fail} failed, {silent} without an answer, ${verify:.2} of the cost"
             )?;
         }
         for run in &self.runs {
@@ -449,7 +454,7 @@ mod tests {
         assert_eq!(report.cost_usd(), (0.75, false));
         let text = report.to_string();
         assert!(
-            text.contains("1 of 1 judged changes failed, $0.25"),
+            text.contains("0 passed, 1 failed, 0 without an answer, $0.25"),
             "{text}"
         );
         assert!(text.contains("verifier: fail"), "{text}");

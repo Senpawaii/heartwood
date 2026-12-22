@@ -334,31 +334,39 @@ impl SharedClone {
             diff: String::new(),
         };
         let target = path.to_string_lossy().into_owned();
-        // Forgets a folder of the same name that was deleted without telling git.
-        git(&self.path, &["worktree", "prune"])?;
-        git(&self.path, &["worktree", "add", "--detach", &target, head])?;
+        git(
+            &self.path,
+            &[
+                "worktree",
+                "add", // Also when a folder of this name was deleted without telling git.
+                "--force", "--detach", &target, head,
+            ],
+        )?;
         if let Some(edits) = edits {
             git(path, &["apply", "--index", &edits.to_string_lossy()])?;
         }
         snapshot.diff = git(
             path,
             &[
-                // Attributes from an empty tree, not from the files: a line in `.gitattributes`
-                // can make any file show as binary, without its content.
-                "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904",
                 "diff",
                 "--cached",
                 "--no-color",
+                // Shows every file as text. Otherwise a line in `.gitattributes` or one NUL byte
+                // would replace the content of a file with "Binary files differ".
+                "--text",
                 "--no-ext-diff",
                 "--no-textconv",
                 base,
             ],
         )?;
-        // The pointer to the repository. Without it this is a plain folder.
-        std::fs::remove_file(path.join(".git")).map_err(|error| {
-            GitError::Invalid(format!("could not seal {}: {error}", path.display()))
-        })?;
-        git(&self.path, &["worktree", "prune"])?;
+        // The pointer to the repository, and what it points to. Not `git worktree prune`: that
+        // would also take the data of a seed at work whose agent damaged its pointer.
+        let git_dir = git(path, &["rev-parse", "--absolute-git-dir"])?;
+        std::fs::remove_file(path.join(".git"))
+            .and_then(|()| std::fs::remove_dir_all(git_dir))
+            .map_err(|error| {
+                GitError::Invalid(format!("could not seal {}: {error}", path.display()))
+            })?;
         Ok(snapshot)
     }
 
@@ -1409,13 +1417,21 @@ mod tests {
         std::fs::write(tree.path.join("new.txt"), "new\n").unwrap();
         // Must not hide the content of the change.
         std::fs::write(tree.path.join(".gitattributes"), "*.txt -diff\n").unwrap();
+        std::fs::write(tree.path.join("nul.js"), "/*\0*/ hidden()\n").unwrap();
         let paths = tree.changed_files().unwrap();
         tree.commit_paths("x", &Author::default(), &paths).unwrap();
+        // Another seed's agent deleted its pointer file. That must stay harmless.
+        let other = clone
+            .create_worktree(&f.root, "heartwood/other", "main")
+            .unwrap();
+        std::fs::remove_file(other.path.join(".git")).unwrap();
         // Not committed, so not part of the change.
         std::fs::write(tree.path.join("later.txt"), "x").unwrap();
 
         let snapshot = tree.snapshot(&f.root).unwrap();
         assert!(snapshot.diff.contains("+two") && snapshot.diff.contains("new.txt"));
+        assert!(snapshot.diff.contains("hidden()"));
+        other.head().unwrap();
         assert!(!snapshot.path.join(".git").exists());
         assert!(!snapshot.path.join("later.txt").exists());
         let path = snapshot.path.clone();
@@ -1432,7 +1448,7 @@ mod tests {
                 .unwrap()
                 .lines()
                 .count(),
-            2
+            3
         );
 
         // A change broken on purpose: a patch on top of a commit.

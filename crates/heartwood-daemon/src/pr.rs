@@ -78,6 +78,9 @@ pub trait PrOpener {
 
     /// Opens the PR and returns its URL.
     fn open(&self, repo_url: &str, pr: &PullRequest) -> Result<String, PrError>;
+
+    /// Adds a comment to a pull request it opened.
+    fn comment(&self, pr_url: &str, text: &str) -> Result<(), PrError>;
 }
 
 /// `owner/repo` for the GitHub url forms a seed may use.
@@ -243,16 +246,39 @@ impl PrOpener for GhApiPrOpener {
             Err(PrError::NoUrl(out))
         }
     }
+
+    fn comment(&self, pr_url: &str, text: &str) -> Result<(), PrError> {
+        let (owner, repo, number) =
+            pull_request_parts(pr_url).ok_or_else(|| PrError::Unsupported(pr_url.to_string()))?;
+        let payload = serde_json::json!({ "body": text });
+        gh_api(
+            &[
+                &format!("repos/{owner}/{repo}/issues/{number}/comments"),
+                "--input",
+                "-",
+            ],
+            payload.to_string().into_bytes(),
+        )
+        .map(|_| ())
+    }
 }
 
 /// Records requests and returns scripted URLs, for tests.
 #[derive(Default)]
 pub struct FakePrOpener {
     pub opened: Mutex<Vec<(String, PullRequest)>>,
+    pub comments: Mutex<Vec<String>>,
     pub fail_with: Mutex<Option<String>>,
 }
 
 impl PrOpener for FakePrOpener {
+    fn comment(&self, _: &str, text: &str) -> Result<(), PrError> {
+        if let Ok(mut comments) = self.comments.lock() {
+            comments.push(text.to_string());
+        }
+        Ok(())
+    }
+
     fn open(&self, repo_url: &str, pr: &PullRequest) -> Result<String, PrError> {
         if let Ok(Some(message)) = self.fail_with.lock().map(|m| m.clone()) {
             return Err(PrError::Failed {

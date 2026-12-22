@@ -585,23 +585,28 @@ fn second_opinion(
     log: &mut Journal,
 ) -> Option<Opinion> {
     let verifier = config.verifier.as_deref()?;
-    let snapshot = match tree.snapshot(&config.work_root) {
-        Ok(snapshot) => snapshot,
+    let choice = AgentChoice::default();
+    let opinion = match tree.snapshot(&config.work_root) {
+        Ok(snapshot) => {
+            let checks: Vec<String> = report.results.iter().map(|r| r.name.clone()).collect();
+            let change = Change {
+                goal: &seed.goal,
+                constraints: &seed.constraints,
+                checks: &checks,
+                diff: &snapshot.diff,
+                files: &snapshot.path,
+            };
+            verify(&change, verifier, &choice, VERIFY_COST_USD)
+        }
+        // On record like any other, so that a verifier that never works is noticed.
         Err(error) => {
-            log.push(format!("no second opinion: {error}"));
-            return None;
+            let nothing = Usage {
+                cost_usd: Some(0.0),
+                ..Usage::default()
+            };
+            Opinion::inconclusive(error.to_string(), Some(nothing))
         }
     };
-    let checks: Vec<String> = report.results.iter().map(|r| r.name.clone()).collect();
-    let change = Change {
-        goal: &seed.goal,
-        constraints: &seed.constraints,
-        checks: &checks,
-        diff: &snapshot.diff,
-        files: &snapshot.path,
-    };
-    let choice = AgentChoice::default();
-    let opinion = verify(&change, verifier, &choice, VERIFY_COST_USD);
     log.record(&Event::Verified {
         adapter: verifier.id().into(),
         agent: verifier.resolve(&choice),
@@ -616,6 +621,19 @@ fn second_opinion(
         quoted(&describe_opinion(&opinion))
     ));
     Some(opinion)
+}
+
+fn opinion_comment(opinion: &Opinion) -> String {
+    let mut text = format!(
+        "## Second opinion: {}\n\nFrom an agent that did not write the change and could only read \
+         it. On trial: it blocks nothing yet.\n",
+        opinion.verdict.as_str()
+    );
+    let details = describe_opinion(opinion);
+    if !details.is_empty() {
+        let _ = write!(text, "\n{}\n", fenced(&details));
+    }
+    text
 }
 
 fn describe_opinion(opinion: &Opinion) -> String {
@@ -671,8 +689,6 @@ fn publish(
         return Ok(());
     }
     log.push(format!("pushed {}", tree.branch));
-    // After the push: from here on the work cannot be lost, however long this takes.
-    run.opinion = second_opinion(seed, tree, report, config, log);
     let body = with_trailer(&pr_body(seed, report, run), &config.trailer);
     let pr = PullRequest {
         title,
@@ -687,6 +703,15 @@ fn publish(
         Ok(url) => {
             log.push(format!("opened {url}"));
             log.record(&Event::Opened { pr: url.clone() });
+            // Last, because it may take long and changes nothing: whatever happens now, the pull
+            // request is there.
+            run.opinion = second_opinion(seed, tree, report, config, log);
+            if let Some(opinion) = &run.opinion {
+                let text = with_trailer(&opinion_comment(opinion), &config.trailer);
+                if let Err(error) = prs.comment(&url, &text) {
+                    log.push(format!("could not post the second opinion: {error}"));
+                }
+            }
             run.outcome = Outcome::PrOpened { url };
         }
         Err(error) => {
@@ -952,18 +977,6 @@ fn pr_body(seed: &Seed, report: &GateReport, run: &SeedRun) -> String {
             "\n## Agent's notes\n\nThe agent's own account. The checks above are the evidence.\n\n{}\n",
             fenced(&run.notes)
         );
-    }
-    if let Some(opinion) = &run.opinion {
-        let _ = write!(
-            body,
-            "\n## Second opinion: {}\n\nFrom an agent that did not write the change and could only \
-             read it. On trial: it blocks nothing yet.\n",
-            opinion.verdict.as_str()
-        );
-        let text = describe_opinion(opinion);
-        if !text.is_empty() {
-            let _ = write!(body, "\n{}\n", fenced(&text));
-        }
     }
     let _ = write!(
         body,
@@ -1689,11 +1702,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((request.prompt.clone(), files));
+            let code = request.prompt.split("\"code\": \"").nth(1).unwrap()[..16].to_string();
             Ok(RunOutcome {
                 status: RunStatus::Completed,
                 final_message: self
                     .answer
                     .clone()
+                    .map(|answer| answer.replace("CODE", &code))
                     .map_err(|()| AdapterError::Parse("boom".into()))?,
                 usage: Usage {
                     cost_usd: Some(0.2),
@@ -1707,7 +1722,7 @@ mod tests {
     #[test]
     fn the_second_opinion_is_recorded_and_shown_and_blocks_nothing() {
         let answers = [
-            Ok(r#"{"goal_met":"yes","findings":[{"file":"done.txt","line":1,"summary":"IS-EMPTY","scenario":"always"}]}"#.to_string()),
+            Ok(r#"{"code":"CODE","goal_met":"yes","findings":[{"file":"done.txt","line":1,"summary":"IS-EMPTY","scenario":"always"}]}"#.to_string()),
             Err(()),
         ];
         for (n, answer) in answers.into_iter().enumerate() {
@@ -1730,13 +1745,14 @@ mod tests {
                 "{:?}",
                 run.log
             );
-            let body = prs.opened.lock().unwrap()[0].1.body.clone();
+            assert_eq!(prs.opened.lock().unwrap().len(), 1);
+            let body = prs.comments.lock().unwrap()[0].clone();
             let summary = &Report::new(&store.all().unwrap()).runs[0];
             if answer.is_ok() {
                 assert!(body.contains("Second opinion: fail") && body.contains("IS-EMPTY"));
                 assert_eq!(summary.verdict, Some(heartwood_core::Verdict::Fail));
                 assert!((summary.verify_cost_usd - 0.2).abs() < 1e-9);
-                assert!(body.contains("$0.10 plus $0.20 for the second opinion"));
+                assert!(run.cost().contains("$0.10 plus $0.20"));
             } else {
                 assert!(body.contains("Second opinion: inconclusive"), "{body}");
                 assert!(summary.cost_incomplete());
@@ -2137,6 +2153,9 @@ mod tests {
     fn an_unsupported_repository_costs_nothing() {
         struct Never;
         impl PrOpener for Never {
+            fn comment(&self, _: &str, _: &str) -> Result<(), PrError> {
+                panic!("must not be called");
+            }
             fn supports(&self, _: &str) -> bool {
                 false
             }

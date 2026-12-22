@@ -158,9 +158,11 @@ impl ClaudeCodeAdapter {
         // as the owner, with no trust prompt (seen on the real CLI).
         args.push("--strict-mcp-config".into());
         if self.only_tools.is_some() {
-            // Leaves out the owner's settings too. A `Read` rule in them opens the whole machine
-            // to the agent, and this flag holds against one (both seen on the real CLI).
-            args.push("--restricted".into());
+            // `--restricted` leaves out the owner's settings too. A `Read` rule in them opens the
+            // whole machine to the agent, and the flag holds against one (both seen on the real
+            // CLI). `--safe-mode` leaves out every CLAUDE.md: in what is being judged, it would be
+            // the author giving instructions to the judge.
+            args.extend(["--restricted", "--safe-mode"].map(String::from));
         } else {
             args.extend(["--setting-sources", "user"].map(String::from));
         }
@@ -386,7 +388,7 @@ mod tests {
     fn a_read_only_agent_has_only_tools_that_read() {
         let args = ClaudeCodeAdapter::read_only().args(&request()).join(" ");
         assert!(args.contains("--tools Read,Grep,Glob"), "{args}");
-        assert!(args.contains("--restricted") && !args.contains("--setting-sources"));
+        assert!(args.contains("--restricted --safe-mode") && !args.contains("--setting-sources"));
         assert!(!args.contains("acceptEdits") && !args.contains("--allowedTools"));
         let usual = ClaudeCodeAdapter::default().args(&request()).join(" ");
         assert!(!usual.contains("--tools"));
