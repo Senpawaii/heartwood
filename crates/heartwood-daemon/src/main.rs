@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use std::time::Duration;
@@ -7,7 +7,9 @@ use heartwood_adapter::ClaudeCodeAdapter;
 use heartwood_daemon::load_seed;
 use heartwood_daemon::pipeline::{Outcome, PipelineConfig, run_seed};
 use heartwood_daemon::pr::GhApiPrOpener;
+use heartwood_daemon::sync::sync;
 use heartwood_gate::{CheckOutcome, run_gate};
+use heartwood_rings::{Report, RingError, RingStore};
 
 /// Each check may run this long before it is stopped and counted as failed.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -31,11 +33,48 @@ fn main() -> ExitCode {
         },
         [command, path, workdir] if command == "gate" => gate(path, workdir),
         [command, path, work_root] if command == "run" => run(path, work_root),
+        [command, work_root] if command == "report" => report(work_root, false),
+        [command, work_root] if command == "sync" => report(work_root, true),
         _ => {
             eprintln!(
-                "usage: heartwood check-seed <seed.json>\n       heartwood gate <seed.json> <workdir>\n       heartwood run <seed.json> <work-root>   (reads $HEARTWOOD_TRAILER)"
+                "usage: heartwood check-seed <seed.json>\n       heartwood gate <seed.json> <workdir>\n       heartwood run <seed.json> <work-root>   (reads $HEARTWOOD_TRAILER)\n       heartwood sync <work-root>              (asks GitHub what became of the pull requests, then reports)\n       heartwood report <work-root>"
             );
             ExitCode::from(2)
+        }
+    }
+}
+
+/// The record of every run, next to the clones and worktrees.
+fn open_rings(work_root: &Path) -> Result<RingStore, RingError> {
+    RingStore::open(&work_root.join("rings.db"))
+}
+
+/// Prints speed, quality and cost over all runs.
+fn report(work_root: &str, ask_forge: bool) -> ExitCode {
+    let work_root = Path::new(work_root);
+    let result = open_rings(work_root).and_then(|store| {
+        let problems = if ask_forge {
+            sync(&store, &GhApiPrOpener, work_root)?
+        } else {
+            Vec::new()
+        };
+        Ok((Report::new(&store.all()?), problems))
+    });
+    match result {
+        Ok((report, problems)) => {
+            print!("{report}");
+            for problem in &problems {
+                eprintln!("{problem}");
+            }
+            if problems.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -93,7 +132,17 @@ fn run(path: &str, work_root: &str) -> ExitCode {
     let agent = ClaudeCodeAdapter::default().allowing_commands(commands);
     let mut config = PipelineConfig::new(PathBuf::from(work_root));
     config.trailer = std::env::var("HEARTWOOD_TRAILER").unwrap_or_default();
-    match run_seed(&seed, &agent, &GhApiPrOpener, &config) {
+    let rings = match std::fs::create_dir_all(work_root)
+        .map_err(|e| e.to_string())
+        .and_then(|()| open_rings(Path::new(work_root)).map_err(|e| e.to_string()))
+    {
+        Ok(rings) => rings,
+        Err(error) => {
+            eprintln!("cannot keep a record in {work_root}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run_seed(&seed, &agent, &GhApiPrOpener, &rings, &config) {
         Ok(run) => {
             for line in &run.log {
                 println!("{line}");

@@ -6,12 +6,13 @@
 
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use heartwood_adapter::{AdapterError, AgentAdapter, RunRequest, RunStatus};
+use heartwood_adapter::{AdapterError, AgentAdapter, RunOutcome, RunRequest, RunStatus};
 use heartwood_core::{AgentChoice, Autonomy, Before, Effort, Seed, Usage};
 use heartwood_gate::{CheckOutcome, CheckResult, GateReport, run_gate};
 use heartwood_git::{Author, GitError};
+use heartwood_rings::{CheckRecord, Event, Recorder, RingError};
 use thiserror::Error;
 
 use crate::pr::{PrError, PrOpener, PullRequest};
@@ -49,6 +50,8 @@ pub enum PipelineError {
     #[error("pull request: {0}")]
     Pr(#[from] PrError),
     #[error("{0}")]
+    Record(#[from] RingError),
+    #[error("{0}")]
     Unsupported(String),
 }
 
@@ -81,6 +84,84 @@ pub enum Outcome {
     Errored { message: String },
 }
 
+impl Outcome {
+    /// Its name in the run record. These are stored, so they never change.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::PrOpened { .. } => "pull request opened",
+            Self::GateFailed => "checks failed",
+            Self::NotReady { .. } => "not ready",
+            Self::NoChanges => "no changes",
+            Self::Declined { .. } => "declined",
+            Self::BudgetExhausted => "budget exhausted",
+            Self::AgentStopped { .. } => "agent stopped",
+            Self::PrFailed { .. } => "pull request failed",
+            Self::PushFailed { .. } => "push failed",
+            Self::Errored { .. } => "error",
+        }
+    }
+
+    fn finished(&self) -> Event {
+        let (detail, pr) = match self {
+            Self::PrOpened { url } => (String::new(), Some(url.clone())),
+            Self::GateFailed | Self::NoChanges | Self::BudgetExhausted => (String::new(), None),
+            Self::NotReady { reason }
+            | Self::Declined { reason }
+            | Self::AgentStopped { reason } => (reason.clone(), None),
+            Self::PrFailed { branch, message } | Self::PushFailed { branch, message } => {
+                (format!("{branch}: {message}"), None)
+            }
+            Self::Errored { message } => (message.clone(), None),
+        };
+        Event::Finished {
+            outcome: self.name().into(),
+            detail,
+            pr,
+        }
+    }
+}
+
+/// What happens to a run: lines for the person watching, events for the lasting record.
+struct Journal<'a> {
+    lines: Vec<String>,
+    rings: &'a dyn Recorder,
+    run: String,
+}
+
+impl Journal<'_> {
+    fn push(&mut self, line: String) {
+        self.lines.push(line);
+    }
+
+    /// A failure here is shown but does not stop the run: the work may already be paid for.
+    /// Whether the record works at all is known by then, because the first event must be written.
+    fn record(&mut self, event: &Event) {
+        if let Err(error) = self.rings.record(&self.run, event) {
+            self.push(format!("not recorded: {error}"));
+        }
+    }
+}
+
+fn check_records(seed: &Seed, results: &[CheckResult]) -> Vec<CheckRecord> {
+    let record = |result: &CheckResult| {
+        let passed = result.outcome == CheckOutcome::Passed;
+        let check = seed.done_when.iter().find(|c| c.name == result.name);
+        CheckRecord {
+            name: result.name.clone(),
+            before: check.map(|c| c.before).unwrap_or_default(),
+            passed,
+            outcome: result.outcome.to_string(),
+            duration_ms: result.duration_ms,
+            output: if passed {
+                String::new()
+            } else {
+                printable(&result.output_tail)
+            },
+        }
+    };
+    results.iter().map(record).collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct SeedRun {
     pub outcome: Outcome,
@@ -100,6 +181,7 @@ pub fn run_seed(
     seed: &Seed,
     agent: &dyn AgentAdapter,
     prs: &dyn PrOpener,
+    rings: &dyn Recorder,
     config: &PipelineConfig,
 ) -> Result<SeedRun, PipelineError> {
     if seed.autonomy == Autonomy::AutoMerge {
@@ -115,10 +197,43 @@ pub fn run_seed(
             seed.repo.url
         )));
     }
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut log = Journal {
+        lines: Vec::new(),
+        rings,
+        // The same seed can run again, so its id alone does not name a run.
+        run: format!("{}-{}", seed.id, started.as_millis()),
+    };
+    // Nothing is spent on a run that cannot be recorded.
+    rings.record(&log.run, &Event::Planted { seed: seed.clone() })?;
+    let result = run_planted(seed, agent, prs, config, &mut log);
+    let outcome = match &result {
+        Ok(run) => run.outcome.clone(),
+        Err(error) => Outcome::Errored {
+            message: error.to_string(),
+        },
+    };
+    log.record(&outcome.finished());
+    result.map(|run| SeedRun {
+        log: log.lines,
+        ..run
+    })
+}
+
+/// Everything after the run is on record, up to its outcome.
+fn run_planted(
+    seed: &Seed,
+    agent: &dyn AgentAdapter,
+    prs: &dyn PrOpener,
+    config: &PipelineConfig,
+    log: &mut Journal,
+) -> Result<SeedRun, PipelineError> {
     let clone = heartwood_git::ensure_clone(&config.work_root, &seed.repo.url)?;
     let branch = format!("heartwood/{}", seed.id);
     let tree = clone.create_worktree(&config.work_root, &branch, &seed.repo.base_ref)?;
-    let mut log = vec![format!("worktree {} on {branch}", tree.path.display())];
+    log.push(format!("worktree {} on {branch}", tree.path.display()));
 
     let mut run = SeedRun {
         agent: agent.resolve(&seed.agent),
@@ -132,12 +247,12 @@ pub fn run_seed(
     };
     // An error after the agent started must not lose what was spent or what happened, so it
     // becomes an outcome of a run that still carries its usage and log.
-    let result = baseline(seed, config, &tree, &mut log).and_then(|problem| match problem {
+    let result = baseline(seed, config, &tree, log).and_then(|problem| match problem {
         Some(reason) => {
             run.outcome = Outcome::NotReady { reason };
             Ok(())
         }
-        None => drive(seed, agent, prs, config, &tree, &mut run, &mut log),
+        None => drive(seed, agent, prs, config, &tree, &mut run, log),
     });
     if let Err(error) = result {
         log.push(format!("error:\n{}", quoted(&error.to_string())));
@@ -157,7 +272,6 @@ pub fn run_seed(
     if let Err(error) = cleaned {
         log.push(format!("could not clean up the worktree: {error}"));
     }
-    run.log = log;
     Ok(run)
 }
 
@@ -169,7 +283,7 @@ fn drive(
     config: &PipelineConfig,
     tree: &heartwood_git::Worktree,
     run: &mut SeedRun,
-    log: &mut Vec<String>,
+    log: &mut Journal,
 ) -> Result<(), PipelineError> {
     agent.prepare(&tree.path)?;
     let mut feedback: Option<String> = None;
@@ -201,6 +315,7 @@ fn drive(
             max_turns: seed.budget.max_turns,
             max_cost_usd: remaining,
         });
+        log.record(&attempted(attempt, agent.id(), &run.agent, &result));
         // First, because an agent may be cut off, time out or crash right after declining, and a
         // retry may decline on top of an earlier attempt's half-done change.
         let refusal = declined(&tree.path);
@@ -259,6 +374,11 @@ fn drive(
         for result in &report.results {
             log.push(format!("check {}: {}", result.name, result.outcome));
         }
+        log.record(&Event::Checked {
+            attempt,
+            checks: check_records(seed, &report.results),
+            files: changed.clone(),
+        });
         let passed = report.passed();
         feedback = (!passed).then(|| describe_failures(&report));
         run.gate = Some(report);
@@ -283,14 +403,29 @@ fn drive(
 
 /// Runs the checks on the untouched repository, before anything is paid for. Returns what is
 /// wrong, if the agent could not succeed or its success would prove nothing.
-///
-/// In a throwaway clone at the same commit: output of a build of the old code, or a tag a check
-/// creates, would otherwise reach the agent's worktree and change what its checks say.
 fn baseline(
     seed: &Seed,
     config: &PipelineConfig,
     worktree: &heartwood_git::Worktree,
-    log: &mut Vec<String>,
+    log: &mut Journal,
+) -> Result<Option<String>, PipelineError> {
+    let mut results = Vec::new();
+    let problem = find_problem(seed, config, worktree, &mut results, log)?;
+    log.record(&Event::Tried {
+        checks: check_records(seed, &results),
+        problem: problem.clone(),
+    });
+    Ok(problem)
+}
+
+/// In a throwaway clone at the same commit: output of a build of the old code, or a tag a check
+/// creates, would otherwise reach the agent's worktree and change what its checks say.
+fn find_problem(
+    seed: &Seed,
+    config: &PipelineConfig,
+    worktree: &heartwood_git::Worktree,
+    results: &mut Vec<CheckResult>,
+    log: &mut Journal,
 ) -> Result<Option<String>, PipelineError> {
     let trial = worktree.trial(&config.work_root)?;
     let tree = &trial.tree;
@@ -346,6 +481,7 @@ fn baseline(
             log.push(quoted(&result.output_tail));
         }
         problems.extend(problem);
+        results.push(result.clone());
         match tree.verify_branch() {
             Ok(()) => {}
             Err(GitError::Invalid(_)) => {
@@ -413,7 +549,7 @@ fn publish(
     run: &mut SeedRun,
     config: &PipelineConfig,
     prs: &dyn PrOpener,
-    log: &mut Vec<String>,
+    log: &mut Journal,
 ) -> Result<(), PipelineError> {
     let Some(report) = run.gate.as_ref() else {
         return Ok(());
@@ -466,6 +602,33 @@ fn publish(
         }
     }
     Ok(())
+}
+
+fn attempted(
+    attempt: u32,
+    adapter: &str,
+    agent: &AgentChoice,
+    result: &Result<RunOutcome, AdapterError>,
+) -> Event {
+    let (usage, stopped, notes) = match result {
+        Ok(outcome) => (
+            Some(outcome.usage.clone()),
+            match &outcome.status {
+                RunStatus::Failed { reason } => Some(reason.clone()),
+                RunStatus::Completed => None,
+            },
+            printable(&outcome.final_message),
+        ),
+        Err(error) => (None, Some(error.to_string()), String::new()),
+    };
+    Event::Attempted {
+        attempt,
+        adapter: adapter.into(),
+        agent: agent.clone(),
+        usage,
+        stopped,
+        notes,
+    }
 }
 
 fn first_line(text: &str) -> String {
@@ -682,11 +845,13 @@ mod tests {
     use std::process::Command;
     use std::sync::Mutex;
 
-    use heartwood_adapter::{Detected, RunOutcome};
+    use heartwood_adapter::Detected;
     use heartwood_core::{Budget, Check, RepoRef};
+    use heartwood_rings::{Report, RingStore};
 
     use super::*;
-    use crate::pr::FakePrOpener;
+    use crate::pr::{FakePrOpener, PrState, PrWatcher};
+    use crate::sync::sync;
 
     type Edit = Box<dyn Fn(u32, &Path) + Send + Sync>;
 
@@ -849,6 +1014,11 @@ mod tests {
         World { root, origin }
     }
 
+    /// A record of its own, for tests that do not look at it.
+    fn rings() -> RingStore {
+        RingStore::in_memory().unwrap()
+    }
+
     /// Commits an executable file to `main` on the origin.
     fn add_to_origin(w: &World, name: &str, content: &str) {
         use std::os::unix::fs::PermissionsExt;
@@ -912,6 +1082,7 @@ mod tests {
             &seed_for(&w, "p1", &["test", "-f", "done.txt"]),
             &agent,
             &prs,
+            &rings(),
             &config(&w),
         )
         .unwrap();
@@ -949,7 +1120,7 @@ mod tests {
             model: Some("opus".into()),
             effort: Some(Effort::Medium),
         };
-        run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap();
         let calls = agent.calls.lock().unwrap();
         assert_eq!(calls[0].model.as_deref(), Some("opus"));
         assert_eq!(calls[0].effort, Some(Effort::Medium));
@@ -966,7 +1137,7 @@ mod tests {
         let prs = FakePrOpener::default();
         let mut seed = seed_for(&w, "dc1", &["test", "-f", "done.txt"]);
         seed.agent.effort = Some(Effort::Low);
-        run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap();
         let calls = agent.calls.lock().unwrap();
         assert_eq!(calls[0].model.as_deref(), Some("usual"));
         assert_eq!(calls[0].effort, Some(Effort::Low));
@@ -982,7 +1153,7 @@ mod tests {
         });
         let prs = FakePrOpener::default();
         let seed = seed_for(&w, "no1", &["test", "-f", "done.txt"]);
-        run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap();
         let body = prs.opened.lock().unwrap()[0].1.body.clone();
         assert!(
             body.contains("````text\nleft alone: ```x``` for @someone\n````"),
@@ -1004,7 +1175,7 @@ mod tests {
         agent.fail_attempt = Some(1);
         let prs = FakePrOpener::default();
         let seed = seed_for(&w, "de1", &["test", "-f", "done.txt"]);
-        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let run = run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap();
         assert!(
             matches!(&run.outcome, Outcome::Declined { reason } if reason.contains("too risky")),
             "{:?}",
@@ -1035,7 +1206,14 @@ mod tests {
     fn a_refusal_survives_an_agent_that_never_reports_back() {
         let w = world("hang");
         let seed = seed_for(&w, "ha1", &["true"]);
-        let run = run_seed(&seed, &HangingAgent, &FakePrOpener::default(), &config(&w)).unwrap();
+        let run = run_seed(
+            &seed,
+            &HangingAgent,
+            &FakePrOpener::default(),
+            &rings(),
+            &config(&w),
+        )
+        .unwrap();
         assert_eq!(
             run.outcome,
             Outcome::Declined {
@@ -1054,6 +1232,7 @@ mod tests {
             &seed_for(&w, "pe1", &["true"]),
             &agent,
             &FakePrOpener::default(),
+            &rings(),
             &config(&w),
         )
         .unwrap();
@@ -1088,7 +1267,7 @@ mod tests {
         agent.fail_attempt = Some(1);
         let prs = FakePrOpener::default();
         let seed = seed_for(&w, "co1", &["test", "-f", "done.txt"]);
-        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let run = run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap();
         assert!(
             matches!(run.outcome, Outcome::PrOpened { .. }),
             "{:?}",
@@ -1104,7 +1283,14 @@ mod tests {
             std::fs::write(dir.join("done` @someone `y"), "x").unwrap();
         });
         let prs = FakePrOpener::default();
-        run_seed(&seed_for(&w, "na1", &["true"]), &agent, &prs, &config(&w)).unwrap();
+        run_seed(
+            &seed_for(&w, "na1", &["true"]),
+            &agent,
+            &prs,
+            &rings(),
+            &config(&w),
+        )
+        .unwrap();
         let body = prs.opened.lock().unwrap()[0].1.body.clone();
         assert!(body.contains("- `done? @someone ?y`\n"), "{body}");
     }
@@ -1151,7 +1337,14 @@ mod tests {
         let agent = EditingAgent::new(0.1, |_, _| {});
         let mut seed = seed_for(&w, "br1", &["sh", "-c", "echo SETUP-IS-BROKEN; exit 1"]);
         seed.done_when[0].before = Before::Passes;
-        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        let run = run_seed(
+            &seed,
+            &agent,
+            &FakePrOpener::default(),
+            &rings(),
+            &config(&w),
+        )
+        .unwrap();
         assert!(
             matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains("before any change")),
             "{:?}",
@@ -1172,7 +1365,14 @@ mod tests {
             ("va3", vec!["/no/such/tool"], "install its program"),
         ] {
             let seed = seed_for(&w, id, &argv);
-            let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+            let run = run_seed(
+                &seed,
+                &agent,
+                &FakePrOpener::default(),
+                &rings(),
+                &config(&w),
+            )
+            .unwrap();
             assert!(
                 matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains(expected)),
                 "{:?}",
@@ -1192,7 +1392,14 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         });
         let seed = seed_for(&w, "ns1", &["./check.sh"]);
-        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        let run = run_seed(
+            &seed,
+            &agent,
+            &FakePrOpener::default(),
+            &rings(),
+            &config(&w),
+        )
+        .unwrap();
         assert!(
             matches!(run.outcome, Outcome::PrOpened { .. }),
             "{:?}",
@@ -1216,7 +1423,14 @@ mod tests {
             .to_vec(),
             before: Before::Passes,
         });
-        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        let run = run_seed(
+            &seed,
+            &agent,
+            &FakePrOpener::default(),
+            &rings(),
+            &config(&w),
+        )
+        .unwrap();
         assert!(
             matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains("once the other checks have run")),
             "{:?}",
@@ -1248,8 +1462,155 @@ mod tests {
             ),
         ];
         seed.done_when[1].before = Before::Fails;
-        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        let run = run_seed(
+            &seed,
+            &agent,
+            &FakePrOpener::default(),
+            &rings(),
+            &config(&w),
+        )
+        .unwrap();
         assert_eq!(run.outcome, Outcome::NoChanges, "{:?}", run.log);
+    }
+
+    fn kinds(store: &RingStore) -> Vec<String> {
+        let rings = store.all().unwrap();
+        assert!(rings.windows(2).all(|w| w[0].run == w[1].run));
+        rings
+            .iter()
+            .map(|r| serde_json::to_value(&r.event).unwrap()["kind"].to_string())
+            .map(|kind| kind.trim_matches('"').to_string())
+            .collect()
+    }
+
+    #[test]
+    fn every_stage_of_a_run_is_on_record() {
+        let w = world("record");
+        let store = rings();
+        let agent = EditingAgent::new(0.25, |n, dir| {
+            std::fs::write(dir.join(if n == 1 { "wrong.txt" } else { "done.txt" }), "x").unwrap();
+        });
+        let seed = seed_for(&w, "rec1", &["sh", "-c", "echo looking; test -f done.txt"]);
+        run_seed(&seed, &agent, &FakePrOpener::default(), &store, &config(&w)).unwrap();
+        let expected = [
+            "planted",
+            "tried",
+            "attempted",
+            "checked",
+            "attempted",
+            "checked",
+            "finished",
+        ];
+        assert_eq!(kinds(&store), expected);
+        let rings = store.all().unwrap();
+        let Event::Checked { checks, .. } = &rings[3].event else {
+            panic!("{:?}", rings[3]);
+        };
+        assert!(!checks[0].passed && checks[0].output.contains("looking"));
+        assert_eq!(checks[0].before, Before::Fails);
+        let report = Report::new(&rings);
+        assert_eq!(report.cost_usd(), (0.5, false));
+        assert_eq!(report.first_try(), (0, 1));
+        assert!(report.runs[0].pr.is_some());
+    }
+
+    #[test]
+    fn a_run_that_fails_early_still_has_an_ending_on_record() {
+        let w = world("record-early");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let prs = FakePrOpener::default();
+
+        let store = rings();
+        let ready = seed_for(&w, "re1", &["sh", "-c", "exit 0"]);
+        run_seed(&ready, &agent, &prs, &store, &config(&w)).unwrap();
+        assert_eq!(kinds(&store), ["planted", "tried", "finished"]);
+
+        let store = rings();
+        let mut nowhere = seed_for(&w, "re2", &["test", "-f", "x"]);
+        nowhere.repo.base_ref = "no-such-branch".into();
+        run_seed(&nowhere, &agent, &prs, &store, &config(&w)).unwrap_err();
+        assert_eq!(kinds(&store), ["planted", "finished"]);
+
+        let store = rings();
+        let crash = seed_for(&w, "re3", &["test", "-f", "x"]);
+        run_seed(&crash, &Crashing, &prs, &store, &config(&w)).unwrap();
+        assert_eq!(kinds(&store), ["planted", "tried", "attempted", "finished"]);
+        // It may have cost something, so the total is not claimed to be complete.
+        assert_eq!(Report::new(&store.all().unwrap()).cost_usd(), (0.0, true));
+    }
+
+    struct BrokenRecord;
+    impl Recorder for BrokenRecord {
+        fn record(&self, _: &str, _: &Event) -> Result<(), RingError> {
+            Err(RingError::Encode(
+                serde_json::from_str::<u8>("disk full").unwrap_err(),
+            ))
+        }
+    }
+
+    #[test]
+    fn nothing_is_spent_on_a_run_that_cannot_be_recorded() {
+        let w = world("record-broken");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let seed = seed_for(&w, "rb1", &["test", "-f", "x"]);
+        let prs = FakePrOpener::default();
+        run_seed(&seed, &agent, &prs, &BrokenRecord, &config(&w)).unwrap_err();
+        assert!(agent.prompts().is_empty());
+    }
+
+    /// Answers with a fixed state.
+    struct Forge(Mutex<PrState>);
+    impl PrWatcher for Forge {
+        fn state(&self, _: &str) -> Result<PrState, PrError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    #[test]
+    fn sync_records_a_merge_and_a_later_revert_once_each() {
+        let w = world("sync");
+        let store = rings();
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let seed = seed_for(&w, "sy1", &["test", "-f", "done.txt"]);
+        let prs = FakePrOpener::default();
+        run_seed(&seed, &agent, &prs, &store, &config(&w)).unwrap();
+        let forge = Forge(Mutex::new(PrState::Open));
+        let work_root = config(&w).work_root;
+        let state = || {
+            for _ in 0..2 {
+                assert_eq!(
+                    sync(&store, &forge, &work_root).unwrap(),
+                    Vec::<String>::new()
+                );
+            }
+            Report::new(&store.all().unwrap()).runs[0]
+                .state()
+                .to_string()
+        };
+        let before = kinds(&store).len();
+        assert_eq!(state(), "pull request opened");
+        *forge.0.lock().unwrap() = PrState::Closed { at_ms: 1 };
+        assert_eq!(state(), "closed without merging");
+
+        // Opened again and merged.
+        let dir = w.root.join("merge");
+        git(
+            &w.root,
+            &["clone", "-q", w.origin.to_str().unwrap(), "merge"],
+        );
+        git(&dir, &["merge", "-q", "--ff-only", "origin/heartwood/sy1"]);
+        git(&dir, &["push", "-q", "origin", "HEAD:main"]);
+        *forge.0.lock().unwrap() = PrState::Merged {
+            at_ms: 2,
+            commit: git(&dir, &["rev-parse", "HEAD"]),
+        };
+        assert_eq!(state(), "merged");
+        git(&dir, &["revert", "--no-edit", "HEAD"]);
+        git(&dir, &["push", "-q", "origin", "HEAD:main"]);
+        assert_eq!(state(), "reverted");
+        assert_eq!(kinds(&store).len(), before + 3);
     }
 
     #[test]
@@ -1258,7 +1619,14 @@ mod tests {
         let agent = EditingAgent::new(0.1, |_, _| {});
         let mut seed = seed_for(&w, "sw1", &["git", "checkout", "-q", "--detach"]);
         seed.done_when[0].before = Before::Passes;
-        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        let run = run_seed(
+            &seed,
+            &agent,
+            &FakePrOpener::default(),
+            &rings(),
+            &config(&w),
+        )
+        .unwrap();
         assert!(
             matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains("leave git alone")),
             "{:?}",
@@ -1282,10 +1650,24 @@ mod tests {
         let script = "mkdir trial-out && echo '*' > trial-out/.gitignore && echo x > trial.txt";
         let mut seed = seed_for(&w, "tr1", &["sh", "-c", script]);
         seed.done_when[0].before = Before::Passes;
-        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        let run = run_seed(
+            &seed,
+            &agent,
+            &FakePrOpener::default(),
+            &rings(),
+            &config(&w),
+        )
+        .unwrap();
         assert_eq!(run.outcome, Outcome::NoChanges, "{:?}", run.log);
         // And it can be run again: the trial's own folder and branch are gone too.
-        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        let run = run_seed(
+            &seed,
+            &agent,
+            &FakePrOpener::default(),
+            &rings(),
+            &config(&w),
+        )
+        .unwrap();
         assert_eq!(run.outcome, Outcome::NoChanges, "{:?}", run.log);
     }
 
@@ -1296,11 +1678,19 @@ mod tests {
             std::fs::write(dir.join("done.txt"), "x").unwrap();
         });
         let prs = FakePrOpener::default();
-        run_seed(&seed_for(&w, "np1", &["true"]), &agent, &prs, &config(&w)).unwrap();
+        run_seed(
+            &seed_for(&w, "np1", &["true"]),
+            &agent,
+            &prs,
+            &rings(),
+            &config(&w),
+        )
+        .unwrap();
         run_seed(
             &seed_for(&w, "np2", &["test", "-f", "done.txt"]),
             &agent,
             &prs,
+            &rings(),
             &config(&w),
         )
         .unwrap();
@@ -1320,6 +1710,7 @@ mod tests {
             &seed_for(&w, "f1", &["test", "-f", "done.txt"]),
             &agent,
             &prs,
+            &rings(),
             &config(&w),
         )
         .unwrap();
@@ -1348,7 +1739,7 @@ mod tests {
             "r1",
             &["sh", "-c", "echo MISSING-FILE-MARKER; test -f done.txt"],
         );
-        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let run = run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap();
         assert!(
             matches!(run.outcome, Outcome::PrOpened { .. }),
             "{:?}",
@@ -1365,7 +1756,14 @@ mod tests {
         let w = world("nochange");
         let agent = EditingAgent::new(0.1, |_, _| {});
         let prs = FakePrOpener::default();
-        let run = run_seed(&seed_for(&w, "n1", &["true"]), &agent, &prs, &config(&w)).unwrap();
+        let run = run_seed(
+            &seed_for(&w, "n1", &["true"]),
+            &agent,
+            &prs,
+            &rings(),
+            &config(&w),
+        )
+        .unwrap();
         assert_eq!(run.outcome, Outcome::NoChanges);
         assert!(
             run.log.iter().any(|l| l.contains("left alone")),
@@ -1384,7 +1782,7 @@ mod tests {
         let prs = FakePrOpener::default();
         let mut seed = seed_for(&w, "b1", &["test", "-f", "done.txt"]);
         seed.budget.max_cost_usd = Some(1.0);
-        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let run = run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap();
         assert_eq!(run.outcome, Outcome::BudgetExhausted);
         assert_eq!(run.attempts, 1);
         assert_eq!(agent.calls.lock().unwrap()[0].max_cost_usd, Some(1.0));
@@ -1399,12 +1797,12 @@ mod tests {
         let prs = FakePrOpener::default();
         let mut seed = seed_for(&w, "d1", &["test", "-f", "done.txt"]);
         seed.autonomy = Autonomy::Draft;
-        run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap();
         assert!(prs.opened.lock().unwrap()[0].1.draft);
 
         seed.id = "d2".into();
         seed.autonomy = Autonomy::AutoMerge;
-        let error = run_seed(&seed, &agent, &prs, &config(&w)).unwrap_err();
+        let error = run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap_err();
         assert!(matches!(error, PipelineError::Unsupported(_)));
     }
 
@@ -1422,6 +1820,7 @@ mod tests {
             &seed_for(&w, "c1", &["test", "-f", "done.txt"]),
             &agent,
             &prs,
+            &rings(),
             &cfg,
         )
         .unwrap();
@@ -1448,8 +1847,14 @@ mod tests {
         }
         let w = world("unsupported");
         let agent = EditingAgent::new(0.1, |_, _| {});
-        let error =
-            run_seed(&seed_for(&w, "u1", &["true"]), &agent, &Never, &config(&w)).unwrap_err();
+        let error = run_seed(
+            &seed_for(&w, "u1", &["true"]),
+            &agent,
+            &Never,
+            &rings(),
+            &config(&w),
+        )
+        .unwrap_err();
         assert!(matches!(error, PipelineError::Unsupported(_)));
         assert!(agent.prompts().is_empty());
         assert!(!w.root.join("home").exists());
@@ -1464,7 +1869,7 @@ mod tests {
         let prs = FakePrOpener::default();
         *prs.fail_with.lock().unwrap() = Some("boom".into());
         let seed = seed_for(&w, "again", &["test", "-f", "done.txt"]);
-        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let run = run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap();
         assert_eq!(
             run.outcome,
             Outcome::PrFailed {
@@ -1477,7 +1882,7 @@ mod tests {
         // Re-running the same id would redo the paid work and fail at the push: it is refused
         // before the agent runs.
         let calls = agent.prompts().len();
-        let error = run_seed(&seed, &agent, &prs, &config(&w)).unwrap_err();
+        let error = run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap_err();
         assert!(
             error.to_string().contains("already exists on origin"),
             "{error}"
@@ -1490,7 +1895,7 @@ mod tests {
         let w = world("midrun");
         let prs = FakePrOpener::default();
         let seed = seed_for(&w, "crash1", &["true"]);
-        let run = run_seed(&seed, &Crashing, &prs, &config(&w)).unwrap();
+        let run = run_seed(&seed, &Crashing, &prs, &rings(), &config(&w)).unwrap();
         assert!(matches!(run.outcome, Outcome::Errored { .. }));
         assert!(run.log.iter().any(|l| l.contains("boom")));
         // The same id can run again: nothing was left behind.
@@ -1498,7 +1903,7 @@ mod tests {
             std::fs::write(dir.join("done.txt"), "x").unwrap();
         });
         let seed2 = seed_for(&w, "crash1", &["test", "-f", "done.txt"]);
-        let run2 = run_seed(&seed2, &agent, &prs, &config(&w)).unwrap();
+        let run2 = run_seed(&seed2, &agent, &prs, &rings(), &config(&w)).unwrap();
         assert!(
             matches!(run2.outcome, Outcome::PrOpened { .. }),
             "{:?}",
@@ -1522,7 +1927,7 @@ mod tests {
                 "test -f done.txt && echo junk > build-output.bin",
             ],
         );
-        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let run = run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap();
         assert!(
             matches!(run.outcome, Outcome::PrOpened { .. }),
             "{:?}",
@@ -1550,7 +1955,7 @@ mod tests {
             &["sh", "-c", "echo junk > leftover.bin; test -f done.txt"],
         );
         let prs = FakePrOpener::default();
-        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let run = run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap();
         assert!(
             matches!(run.outcome, Outcome::PrOpened { .. }),
             "{:?}",
@@ -1573,7 +1978,7 @@ mod tests {
         let mut seed = seed_for(&w, "rw1", &["sh", "-c", "echo formatted > done.txt"]);
         seed.done_when[0].before = Before::Passes;
         let prs = FakePrOpener::default();
-        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let run = run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap();
         assert_eq!(run.outcome, Outcome::GateFailed, "{:?}", run.log);
         assert!(!pushed(&w, "heartwood/rw1"));
         assert!(agent.prompts()[1].contains("rewrote files"));
@@ -1590,7 +1995,7 @@ mod tests {
         });
         let prs = FakePrOpener::default();
         let seed = seed_for(&w, "pf1", &["test", "-f", "done.txt"]);
-        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let run = run_seed(&seed, &agent, &prs, &rings(), &config(&w)).unwrap();
         assert!(
             matches!(run.outcome, Outcome::PushFailed { .. }),
             "{:?}",
@@ -1624,7 +2029,7 @@ mod tests {
         seed.budget.max_cost_usd = Some(1.0);
         let mut cfg = config(&w);
         cfg.max_attempts = 5;
-        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &cfg).unwrap();
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &rings(), &cfg).unwrap();
         assert_eq!(run.outcome, Outcome::BudgetExhausted, "{:?}", run.log);
         assert_eq!(run.attempts, 2);
     }
@@ -1637,7 +2042,14 @@ mod tests {
         }));
         let mut seed = seed_for(&w, "nc1", &["test", "-f", "done.txt"]);
         seed.budget.max_cost_usd = Some(1.0);
-        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        let run = run_seed(
+            &seed,
+            &agent,
+            &FakePrOpener::default(),
+            &rings(),
+            &config(&w),
+        )
+        .unwrap();
         assert_eq!(run.outcome, Outcome::BudgetExhausted);
         assert_eq!(run.attempts, 1);
     }

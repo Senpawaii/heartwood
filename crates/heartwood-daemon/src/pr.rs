@@ -29,6 +29,28 @@ pub enum PrError {
     Failed { how: String, stderr: String },
     #[error("gh printed no pull request url: {0}")]
     NoUrl(String),
+    #[error("gh printed something unexpected: {0}")]
+    Unexpected(String),
+}
+
+/// What became of a pull request. Times are milliseconds since 1970.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrState {
+    Open,
+    Merged { at_ms: i64, commit: String },
+    Closed { at_ms: i64 },
+}
+
+/// `owner`, `repo` and number of a GitHub pull request page.
+pub fn pull_request_parts(url: &str) -> Option<(String, String, u64)> {
+    let (repo, number) = url.rsplit_once("/pull/")?;
+    let (owner, repo) = github_slug(repo)?;
+    Some((owner, repo, number.parse().ok()?))
+}
+
+/// Asks the forge what became of a pull request.
+pub trait PrWatcher {
+    fn state(&self, pr_url: &str) -> Result<PrState, PrError>;
 }
 
 pub trait PrOpener {
@@ -62,6 +84,78 @@ pub fn github_slug(url: &str) -> Option<(String, String)> {
     (valid(owner) && valid(repo)).then(|| (owner.to_string(), repo.to_string()))
 }
 
+/// Runs `gh api <args>` and returns what it printed.
+fn gh_api(args: &[&str], input: Vec<u8>) -> Result<String, PrError> {
+    let mut command = Command::new("gh");
+    command.arg("api").args(args);
+    let ran = heartwood_proc::run_bounded(command, input, Duration::from_secs(120))
+        .map_err(PrError::Spawn)?;
+    let Some(status) = ran.status else {
+        return Err(PrError::TimedOut);
+    };
+    if !status.success() {
+        return Err(PrError::Failed {
+            how: heartwood_proc::describe_exit(status),
+            stderr: String::from_utf8_lossy(&ran.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&ran.stdout).trim().to_string())
+}
+
+/// The part of GitHub's answer that is used, with times turned into seconds by `STATE_QUERY`.
+#[derive(serde::Deserialize)]
+struct GithubState {
+    state: String,
+    merged: Option<i64>,
+    closed: Option<i64>,
+    commit: Option<String>,
+}
+
+const STATE_QUERY: &str = "def t: if . then fromdateiso8601 else null end; {state, merged: (.merged_at|t), closed: (.closed_at|t), commit: .merge_commit_sha}";
+
+fn read_state(text: &str) -> Result<PrState, PrError> {
+    let unexpected = || PrError::Unexpected(text.chars().take(200).collect());
+    let answer: GithubState = serde_json::from_str(text).map_err(|_| unexpected())?;
+    match answer {
+        GithubState {
+            merged: Some(at),
+            commit: Some(commit),
+            ..
+        } => Ok(PrState::Merged {
+            at_ms: at * 1000,
+            commit,
+        }),
+        GithubState {
+            merged: None,
+            closed: Some(at),
+            ..
+        } => Ok(PrState::Closed { at_ms: at * 1000 }),
+        GithubState {
+            merged: None,
+            closed: None,
+            state,
+            ..
+        } if state == "open" => Ok(PrState::Open),
+        _ => Err(unexpected()),
+    }
+}
+
+impl PrWatcher for GhApiPrOpener {
+    fn state(&self, pr_url: &str) -> Result<PrState, PrError> {
+        let (owner, repo, number) =
+            pull_request_parts(pr_url).ok_or_else(|| PrError::Unsupported(pr_url.to_string()))?;
+        let out = gh_api(
+            &[
+                &format!("repos/{owner}/{repo}/pulls/{number}"),
+                "--jq",
+                STATE_QUERY,
+            ],
+            Vec::new(),
+        )?;
+        read_state(&out)
+    }
+}
+
 /// Opens PRs through the REST API with the `gh` CLI. (`gh pr create` uses GraphQL, which some
 /// environments block; the REST endpoint is the portable one.)
 pub struct GhApiPrOpener;
@@ -81,31 +175,16 @@ impl PrOpener for GhApiPrOpener {
             "base": pr.base,
             "draft": pr.draft,
         });
-        let mut command = Command::new("gh");
-        command.args([
-            "api",
-            &format!("repos/{owner}/{repo}/pulls"),
-            "--input",
-            "-",
-            "--jq",
-            ".html_url",
-        ]);
-        let ran = heartwood_proc::run_bounded(
-            command,
+        let out = gh_api(
+            &[
+                &format!("repos/{owner}/{repo}/pulls"),
+                "--input",
+                "-",
+                "--jq",
+                ".html_url",
+            ],
             payload.to_string().into_bytes(),
-            Duration::from_secs(120),
-        )
-        .map_err(PrError::Spawn)?;
-        let Some(status) = ran.status else {
-            return Err(PrError::TimedOut);
-        };
-        let out = String::from_utf8_lossy(&ran.stdout).trim().to_string();
-        if !status.success() {
-            return Err(PrError::Failed {
-                how: heartwood_proc::describe_exit(status),
-                stderr: String::from_utf8_lossy(&ran.stderr).trim().to_string(),
-            });
-        }
+        )?;
         if out.starts_with("https://") {
             Ok(out)
         } else {
@@ -139,6 +218,33 @@ impl PrOpener for FakePrOpener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pull_request_is_merged_closed_or_open_and_anything_else_is_an_error() {
+        let read = |text: &str| read_state(text).ok();
+        // GitHub gives an open pull request a merge_commit_sha too (a trial merge).
+        assert_eq!(
+            read(r#"{"state":"open","merged":null,"closed":null,"commit":"t"}"#),
+            Some(PrState::Open)
+        );
+        assert_eq!(
+            read(r#"{"state":"closed","merged":5,"closed":5,"commit":"c"}"#),
+            Some(PrState::Merged {
+                at_ms: 5000,
+                commit: "c".into()
+            })
+        );
+        assert_eq!(
+            read(r#"{"state":"closed","merged":null,"closed":7,"commit":null}"#),
+            Some(PrState::Closed { at_ms: 7000 })
+        );
+        assert_eq!(read(""), None);
+        assert_eq!(
+            pull_request_parts("https://github.com/o/r/pull/12"),
+            Some(("o".into(), "r".into(), 12))
+        );
+        assert_eq!(pull_request_parts("https://github.com/o/r/pull/x"), None);
+    }
 
     #[test]
     fn github_urls_in_every_allowed_form_give_owner_and_repo() {

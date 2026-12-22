@@ -198,6 +198,25 @@ pub struct Worktree {
     git_dir: PathBuf,
 }
 
+fn says_it_reverts(message: &str, commit: &str, pull_request: &str, title: &str) -> bool {
+    let subject = message.lines().next().unwrap_or_default();
+    let by_title = subject
+        .strip_prefix(&format!("Revert \"{title}\""))
+        // GitHub adds the number of the pull request that did the revert.
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" (#"));
+    by_title
+        || message.lines().any(|line| {
+            let by_hash = line
+                .strip_prefix("This reverts commit ")
+                .is_some_and(|rest| rest.starts_with(commit));
+            let by_number = line
+                .strip_prefix("Reverts ")
+                .and_then(|rest| rest.strip_prefix(pull_request))
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
+            by_hash || by_number
+        })
+}
+
 /// A folder name for a branch, different for every branch: `_` becomes `__` and `/` becomes `_-`.
 /// Only plain characters, because tools run inside this folder and some read its path as a URL:
 /// Node refuses to load any module from a path that contains `%2F`.
@@ -205,7 +224,57 @@ fn folder_name(branch: &str) -> String {
     branch.replace('_', "__").replace('/', "_-")
 }
 
+/// A commit that undid an earlier one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revert {
+    pub commit: String,
+    /// Seconds since 1970.
+    pub at: i64,
+}
+
 impl SharedClone {
+    /// The commit on `origin/<base_ref>` that says it reverts `commit`: by its hash (`git revert`),
+    /// by its pull request (`owner/repo#7`, what GitHub's button writes) or by its title. A change
+    /// undone by hand without saying so is not found.
+    pub fn find_revert(
+        &self,
+        base_ref: &str,
+        commit: &str,
+        pull_request: &str,
+    ) -> Result<Option<Revert>, GitError> {
+        let valid = commit.len() >= 40 && commit.chars().all(|c| c.is_ascii_hexdigit());
+        if !valid {
+            return Err(GitError::Invalid(format!("{commit:?} is not a commit")));
+        }
+        let title = git(&self.path, &["show", "-s", "--format=%s", commit])?;
+        // Only candidates are read in full, so a long history stays cheap.
+        let log = git(
+            &self.path,
+            &[
+                "log",
+                "--reverse",
+                "--extended-regexp",
+                "--grep=^(Revert|This reverts commit|Reverts) ",
+                "--format=%H%x1f%ct%x1f%B%x1e",
+                &format!("{commit}..origin/{base_ref}"),
+            ],
+        )?;
+        for entry in log.split('\u{1e}') {
+            let mut parts = entry.trim_start().splitn(3, '\u{1f}');
+            let (Some(hash), Some(at), Some(message)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if says_it_reverts(message, commit, pull_request, &title) {
+                return Ok(Some(Revert {
+                    commit: hash.to_string(),
+                    at: at.parse().unwrap_or_default(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Creates `root/work/<branch>` on a new `branch` starting at `origin/<base_ref>`.
     /// Refuses to reuse an existing branch or directory: a leftover from an earlier run is
     /// something a person should look at, not something to overwrite silently.
@@ -1086,6 +1155,40 @@ mod tests {
         let first = ensure_clone(&f.root, &with_slash).unwrap();
         let again = ensure_clone(&f.root, &with_slash).unwrap();
         assert_eq!(first.path, again.path);
+    }
+
+    #[test]
+    fn a_revert_is_found_by_hash_number_or_title_and_nothing_else_is() {
+        let says = |message: &str| says_it_reverts(message, "abc123", "o/r#7", "fix: a (#7)");
+        assert!(says("Undo\n\nThis reverts commit abc123."));
+        assert!(says("Revert it\n\nReverts o/r#7"));
+        assert!(says("Revert \"fix: a (#7)\" (#9)"));
+        assert!(!says("Revert it\n\nReverts o/r#71"));
+        assert!(!says("Revert \"fix: b (#8)\""));
+        assert!(!says("Revert \"Revert \"fix: a (#7)\"\""));
+        assert!(!says("docs: This reverts commit abc123 is what git writes"));
+
+        let f = setup("revert");
+        let work = f.root.join("seed");
+        let commit = |args: &[&str]| {
+            let author = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            git(&work, &[&author[..], args].concat()).unwrap();
+            git(&work, &["push", "-q", f.origin.to_str().unwrap(), "main"]).unwrap();
+            git(&work, &["rev-parse", "HEAD"]).unwrap()
+        };
+        std::fs::write(work.join("a.txt"), "two\n").unwrap();
+        let merged = commit(&["commit", "-qam", "fix: a"]);
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        assert_eq!(clone.find_revert("main", &merged, "o/r#7").unwrap(), None);
+        let undone = commit(&["revert", "--no-edit", &merged]);
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let found = clone
+            .find_revert("main", &merged, "o/r#7")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.commit, undone);
+        assert!(found.at > 1_700_000_000);
+        assert!(clone.find_revert("main", "--output=x", "o/r#7").is_err());
     }
 
     #[test]
