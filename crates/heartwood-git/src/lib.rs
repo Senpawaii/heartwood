@@ -442,10 +442,6 @@ impl Worktree {
         }
     }
 
-    pub fn is_ignored(&self, path: &str) -> bool {
-        self.git(&["check-ignore", "--quiet", "--", path]).is_ok()
-    }
-
     pub fn has_changes(&self) -> Result<bool, GitError> {
         Ok(!self.git(&["status", "--porcelain"])?.is_empty())
     }

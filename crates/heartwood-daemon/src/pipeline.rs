@@ -303,7 +303,8 @@ fn baseline(
     }
     let mut problems = Vec::new();
     // Goal checks last. They are expected to stop halfway here, which must not disturb the others;
-    // and if the output of the others is enough to make one pass, it proves nothing.
+    // and if the output of the others is enough to make one pass, it proves nothing. Known limit:
+    // with several goal checks, what one leaves behind can affect the next.
     let (others, goal): (Vec<_>, Vec<_>) = seed
         .done_when
         .iter()
@@ -321,7 +322,7 @@ fn baseline(
             && !check
                 .argv
                 .first()
-                .is_some_and(|program| could_be_created(tree, program));
+                .is_some_and(|program| could_be_created(program));
         let problem = match (check.before, &result.outcome) {
             (Before::Passes, CheckOutcome::Passed) => None,
             (Before::Passes, outcome) => Some(format!(
@@ -365,15 +366,11 @@ fn baseline(
     Ok(Some(problems.join("; ")))
 }
 
-/// Whether the program is a path inside the repository that does not exist yet, so that adding it
-/// may be the goal. One that exists and still cannot start (its interpreter is missing) is not,
-/// nor is a git-ignored one: that is installed or built, not written.
-fn could_be_created(tree: &heartwood_git::Worktree, program: &str) -> bool {
-    program.contains('/')
-        && !program.starts_with('/')
-        && !program.contains("..")
-        && !tree.path.join(program).exists()
-        && !tree.is_ignored(program)
+/// Whether the program is a path inside the repository, so that adding, building or repairing it
+/// may be the goal. When in doubt the answer is yes: a seed refused by mistake can never run,
+/// while one accepted by mistake costs an attempt or two, and the log shows why the check failed.
+fn could_be_created(program: &str) -> bool {
+    program.contains('/') && !program.starts_with('/') && !program.contains("..")
 }
 
 const NO_PROOF: &str = "No check failed before the work, so the checks show that nothing broke, not that the goal was met.";
@@ -1127,16 +1124,11 @@ mod tests {
     #[test]
     fn a_goal_check_that_already_passes_or_cannot_run_stops_before_the_agent_is_paid() {
         let w = world("vacuous");
-        add_to_origin(&w, "broken.sh", "#!/no/such/shell\n");
-        add_to_origin(&w, ".gitignore", "node_modules/\n");
         let agent = EditingAgent::new(0.1, |_, _| {});
         for (id, argv, expected) in [
             ("va1", vec!["test", "-d", "."], "already passes"),
             ("va2", vec!["no-such-program-here"], "install its program"),
             ("va3", vec!["/no/such/tool"], "install its program"),
-            // In the repository, but the program that should run it is not installed.
-            ("va4", vec!["./broken.sh"], "install its program"),
-            ("va5", vec!["node_modules/.bin/tool"], "install its program"),
         ] {
             let seed = seed_for(&w, id, &argv);
             let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
