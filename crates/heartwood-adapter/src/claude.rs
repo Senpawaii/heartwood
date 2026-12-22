@@ -12,6 +12,7 @@ pub struct ClaudeCodeAdapter {
     permission_mode: String,
     allowed_tools: Vec<String>,
     timeout: Duration,
+    detect_timeout: Duration,
 }
 
 /// Variables that would move a run off the logged-in subscription.
@@ -33,6 +34,7 @@ impl Default for ClaudeCodeAdapter {
             // machine, including through a link in the repository (seen on the real CLI).
             allowed_tools: Vec::new(),
             timeout: Duration::from_secs(30 * 60),
+            detect_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -257,17 +259,23 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 
     fn detect(&self) -> Result<Detected, AdapterError> {
-        let output = Command::new(&self.program)
-            .arg("--version")
-            .output()
+        let mut command = Command::new(&self.program);
+        command.arg("--version");
+        let ran = heartwood_proc::run_bounded(command, Vec::new(), self.detect_timeout)
             .map_err(|e| self.spawn_error(e))?;
-        let text = String::from_utf8_lossy(&output.stdout);
+        let Some(status) = ran.status else {
+            return Err(AdapterError::TimedOut {
+                program: self.program.clone(),
+                seconds: self.detect_timeout.as_secs(),
+            });
+        };
+        let text = String::from_utf8_lossy(&ran.stdout);
         let version = text
             .split_whitespace()
             .next()
             .unwrap_or_default()
             .to_string();
-        if !output.status.success() || version.is_empty() {
+        if !status.success() || version.is_empty() {
             return Err(AdapterError::NotInstalled {
                 program: self.program.clone(),
             });
@@ -538,7 +546,15 @@ mod tests {
                 .join(format!("heartwood-claude-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("claude");
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            // Written by a child process: a write handle open in this one can be inherited by a
+            // program another test is starting, and then running the script fails with "Text file
+            // busy".
+            let written = Command::new("sh")
+                .args(["-c", r#"printf '#!/bin/sh\n%s\n' "$1" > "$2""#, "sh", body])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(written.success());
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path.display().to_string()
         }
@@ -710,6 +726,21 @@ mod tests {
                     reason: "the agent exited with code 9".into()
                 }
             );
+        }
+
+        #[test]
+        fn detect_gives_up_on_a_cli_that_hangs() {
+            let adapter = ClaudeCodeAdapter {
+                detect_timeout: Duration::from_millis(200),
+                ..ClaudeCodeAdapter::default()
+            }
+            .with_program(script("detect-hang", "sleep 30"));
+            let started = Instant::now();
+            assert!(matches!(
+                adapter.detect(),
+                Err(AdapterError::TimedOut { .. })
+            ));
+            assert!(started.elapsed() < Duration::from_secs(10));
         }
 
         #[test]
