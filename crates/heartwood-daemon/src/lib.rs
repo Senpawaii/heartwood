@@ -1,5 +1,6 @@
 pub mod pipeline;
 pub mod pr;
+pub mod sync;
 
 use std::path::Path;
 
