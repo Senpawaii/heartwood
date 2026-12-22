@@ -301,7 +301,70 @@ impl SharedClone {
     }
 }
 
+/// A throwaway copy of a worktree's starting point: the same commit, on a branch of the same
+/// name, in a clone of its own. Whatever happens in it (files, ignored output, tags, stashes)
+/// cannot reach the worktree or the shared clone. Deleted when dropped.
+#[derive(Debug)]
+pub struct Trial {
+    pub tree: Worktree,
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.tree.path);
+    }
+}
+
 impl Worktree {
+    /// See [`Trial`]. `root` is the work root the worktree was created under.
+    pub fn trial(&self, root: &Path) -> Result<Trial, GitError> {
+        let _guard = lock();
+        let name = self
+            .clone
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let path = root
+            .join("trial")
+            .join(name)
+            .join(folder_name(&self.branch));
+        // Left by a run that was killed. Nothing in a trial is worth keeping.
+        if path.exists() {
+            std::fs::remove_dir_all(&path).map_err(GitError::Spawn)?;
+        }
+        std::fs::create_dir_all(&path).map_err(GitError::Spawn)?;
+        let trial = Trial {
+            tree: Worktree {
+                git_dir: path.join(".git"),
+                clone: path.clone(),
+                path,
+                branch: self.branch.clone(),
+                start: self.start.clone(),
+            },
+        };
+        let path = &trial.tree.path;
+        let source = self.clone.to_string_lossy().into_owned();
+        let url = git(&self.clone, &["remote", "get-url", "origin"])?;
+        git(
+            path,
+            &["clone", "--no-checkout", "--no-tags", "--", &source, "."],
+        )?;
+        // `origin` must mean what it means in the worktree: a check may compare with origin/main.
+        git(
+            path,
+            &[
+                "fetch",
+                "--prune",
+                "--no-tags",
+                &source,
+                "+refs/remotes/origin/*:refs/remotes/origin/*",
+            ],
+        )?;
+        git(path, &["remote", "set-url", "--", "origin", &url])?;
+        git(path, &["checkout", "-B", &self.branch, &self.start])?;
+        Ok(trial)
+    }
+
     /// Runs git against this worktree with its git directory and work tree named explicitly.
     fn git(&self, args: &[&str]) -> Result<String, GitError> {
         let git_dir = format!("--git-dir={}", self.git_dir.display());
@@ -982,6 +1045,46 @@ mod tests {
         let first = ensure_clone(&f.root, &with_slash).unwrap();
         let again = ensure_clone(&f.root, &with_slash).unwrap();
         assert_eq!(first.path, again.path);
+    }
+
+    #[test]
+    fn a_trial_is_the_same_commit_and_nothing_done_in_it_escapes() {
+        let f = setup("trial");
+        let clone = ensure_clone(&f.root, &url(&f)).unwrap();
+        let tree = clone
+            .create_worktree(&f.root, "heartwood/tr", "main")
+            .unwrap();
+        // Another seed's fetch moves origin/main after this worktree was made.
+        let other = f.root.join("seed");
+        std::fs::write(other.join("a.txt"), "two\n").unwrap();
+        let author = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        git(&other, &[&author[..], &["commit", "-qam", "next"]].concat()).unwrap();
+        git(&other, &["push", "-q", f.origin.to_str().unwrap(), "main"]).unwrap();
+        ensure_clone(&f.root, &url(&f)).unwrap();
+        let refs = || git(&clone.path, &["for-each-ref"]).unwrap();
+        let before = refs();
+
+        let trial = tree.trial(&f.root).unwrap();
+        assert_eq!(trial.tree.head().unwrap(), tree.head().unwrap());
+        trial.tree.verify_branch().unwrap();
+        assert_eq!(
+            git(&trial.tree.path, &["remote", "get-url", "origin"]).unwrap(),
+            url(&f)
+        );
+        assert_eq!(
+            git(&trial.tree.path, &["rev-parse", "origin/main"]).unwrap(),
+            git(&clone.path, &["rev-parse", "origin/main"]).unwrap()
+        );
+        git(&trial.tree.path, &["tag", "v-trial"]).unwrap();
+        git(&trial.tree.path, &["branch", "extra"]).unwrap();
+        std::fs::write(trial.tree.path.join("junk.txt"), "x").unwrap();
+        let path = trial.tree.path.clone();
+        // Dropping it deletes it, and one left by a killed run does not block the next.
+        std::mem::forget(trial);
+        drop(tree.trial(&f.root).unwrap());
+        assert!(!path.exists());
+        assert_eq!(refs(), before);
+        assert!(!tree.has_changes().unwrap());
     }
 
     #[test]
