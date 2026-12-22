@@ -295,11 +295,20 @@ fn baseline(
     }
     let report = run_gate(&seed.done_when, &tree.path, config.check_timeout);
     tree.restore_outside(&[])?;
+    if tree.verify_branch().is_err() {
+        return Ok(Some(
+            "a check switches the branch or rewrites the history of the worktree it runs in, and the agent would be blamed for it: make the checks leave git alone".into(),
+        ));
+    }
     let mut problems = Vec::new();
     for (check, result) in seed.done_when.iter().zip(&report.results) {
+        let missing_program = matches!(result.outcome, CheckOutcome::NotRunnable { .. })
+            && check
+                .argv
+                .first()
+                .is_some_and(|program| !program.contains('/'));
         let problem = match (check.before, &result.outcome) {
-            (Before::Passes, CheckOutcome::Passed)
-            | (Before::Fails, CheckOutcome::Failed { .. }) => None,
+            (Before::Passes, CheckOutcome::Passed) => None,
             (Before::Passes, outcome) => Some(format!(
                 "check {:?} does not pass before any change ({outcome}): fix the repository or this machine, or set \"before\": \"fails\" if passing it is the goal",
                 check.name
@@ -308,17 +317,38 @@ fn baseline(
                 "check {:?} already passes before any change: the goal is already met, or the check does not test it",
                 check.name
             )),
-            (Before::Fails, outcome) => Some(format!(
-                "check {:?} did not run to an answer before any change ({outcome}), so it cannot show that the work was done",
+            (Before::Fails, outcome) if missing_program => Some(format!(
+                "check {:?} cannot run on this machine ({outcome}): install its program",
                 check.name
             )),
+            // Any other failure is accepted, a hang or a missing script too: ending it may be the
+            // goal. The output is logged below, so a failure for the wrong reason can be seen.
+            (Before::Fails, _) => None,
         };
         log.push(format!("before, check {}: {}", result.name, result.outcome));
-        if let Some(problem) = problem {
-            if !result.output_tail.is_empty() {
-                log.push(quoted(&result.output_tail));
+        if result.outcome != CheckOutcome::Passed && !result.output_tail.is_empty() {
+            log.push(quoted(&result.output_tail));
+        }
+        problems.extend(problem);
+    }
+    // The other checks leave git-ignored output behind (a build, a cache). If that alone makes a
+    // goal check pass, it would pass later whatever the agent did.
+    if problems.is_empty() {
+        let goal: Vec<_> = seed
+            .done_when
+            .iter()
+            .filter(|c| c.before == Before::Fails)
+            .cloned()
+            .collect();
+        let again = run_gate(&goal, &tree.path, config.check_timeout);
+        tree.restore_outside(&[])?;
+        for result in &again.results {
+            if result.outcome == CheckOutcome::Passed {
+                problems.push(format!(
+                    "check {:?} passes once the other checks have run, without any work: list it after the check that produces what it reads, or make it test the goal",
+                    result.name
+                ));
             }
-            problems.push(problem);
         }
     }
     if problems.is_empty() {
@@ -1085,11 +1115,7 @@ mod tests {
         let agent = EditingAgent::new(0.1, |_, _| {});
         for (id, argv, expected) in [
             ("va1", vec!["test", "-d", "."], "already passes"),
-            (
-                "va2",
-                vec!["no-such-program-here"],
-                "did not run to an answer",
-            ),
+            ("va2", vec!["no-such-program-here"], "install its program"),
         ] {
             let seed = seed_for(&w, id, &argv);
             let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
@@ -1099,6 +1125,64 @@ mod tests {
                 run.outcome
             );
         }
+        assert!(agent.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_goal_may_be_to_create_the_script_that_checks_it() {
+        let w = world("new-script");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("check.sh");
+            std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        });
+        let seed = seed_for(&w, "ns1", &["./check.sh"]);
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert!(
+            matches!(run.outcome, Outcome::PrOpened { .. }),
+            "{:?}",
+            run.log
+        );
+    }
+
+    #[test]
+    fn a_goal_check_that_other_checks_make_pass_proves_nothing() {
+        let w = world("byproduct");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let mut seed = seed_for(&w, "by1", &["test", "-f", "ignored/report"]);
+        seed.done_when.push(Check {
+            name: "build".into(),
+            argv: [
+                "sh",
+                "-c",
+                "mkdir -p ignored && echo '*' > ignored/.gitignore && echo x > ignored/report",
+            ]
+            .map(String::from)
+            .to_vec(),
+            before: Before::Passes,
+        });
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert!(
+            matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains("without any work")),
+            "{:?}",
+            run.outcome
+        );
+        assert!(agent.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_check_that_leaves_the_branch_is_found_before_the_agent_is_paid() {
+        let w = world("switcher");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let mut seed = seed_for(&w, "sw1", &["git", "checkout", "-q", "--detach"]);
+        seed.done_when[0].before = Before::Passes;
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert!(
+            matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains("leave git alone")),
+            "{:?}",
+            run.outcome
+        );
         assert!(agent.calls.lock().unwrap().is_empty());
     }
 
