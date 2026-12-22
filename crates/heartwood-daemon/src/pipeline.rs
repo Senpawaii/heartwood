@@ -349,6 +349,11 @@ fn baseline(
             }
             Err(error) => return Err(error.into()),
         }
+        // A goal check is expected to stop halfway here, and what it had written by then must not
+        // fail the checks after it.
+        if check.before == Before::Fails {
+            tree.restore_outside(&[])?;
+        }
     }
     // The other checks leave git-ignored output behind (a build, a cache). If that alone makes a
     // goal check pass, it would pass on the agent's second attempt whatever the agent did.
@@ -1199,6 +1204,20 @@ mod tests {
             run.outcome
         );
         assert!(agent.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn half_finished_output_of_a_goal_check_does_not_fail_the_checks_after_it() {
+        let w = world("halfway");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let mut seed = seed_for(&w, "hw1", &["sh", "-c", "echo x > half.txt; exit 1"]);
+        seed.done_when.push(Check {
+            name: "nothing half finished".into(),
+            argv: ["test", "!", "-e", "half.txt"].map(String::from).to_vec(),
+            before: Before::Passes,
+        });
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert_eq!(run.outcome, Outcome::NoChanges, "{:?}", run.log);
     }
 
     #[test]

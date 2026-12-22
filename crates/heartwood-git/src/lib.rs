@@ -311,8 +311,31 @@ pub struct Trial {
 
 impl Drop for Trial {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.tree.path);
+        let _ = delete_tree(&self.tree.path);
     }
+}
+
+/// Deletes a directory even if a tool made folders in it read-only, as Go's module cache does.
+fn delete_tree(path: &Path) -> std::io::Result<()> {
+    if std::fs::remove_dir_all(path).is_ok() || !path.exists() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut folders = vec![path.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))?;
+            for entry in std::fs::read_dir(&folder)? {
+                let entry = entry?;
+                // Not following links, so nothing outside the directory is touched.
+                if entry.file_type()?.is_dir() {
+                    folders.push(entry.path());
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(path)
 }
 
 impl Worktree {
@@ -330,7 +353,12 @@ impl Worktree {
             .join(folder_name(&self.branch));
         // Left by a run that was killed. Nothing in a trial is worth keeping.
         if path.exists() {
-            std::fs::remove_dir_all(&path).map_err(GitError::Spawn)?;
+            delete_tree(&path).map_err(|error| {
+                GitError::Invalid(format!(
+                    "could not delete {}, left by an earlier run ({error}): delete it by hand",
+                    path.display()
+                ))
+            })?;
         }
         std::fs::create_dir_all(&path).map_err(GitError::Spawn)?;
         let trial = Trial {
@@ -362,6 +390,11 @@ impl Worktree {
         )?;
         git(path, &["remote", "set-url", "--", "origin", &url])?;
         git(path, &["checkout", "-B", &self.branch, &self.start])?;
+        // A check may compare with `@{upstream}`, which the worktree has.
+        let upstream = format!("{}@{{upstream}}", self.branch);
+        if let Ok(upstream) = self.git(&["rev-parse", "--abbrev-ref", &upstream]) {
+            git(path, &["branch", "--set-upstream-to", &upstream])?;
+        }
         Ok(trial)
     }
 
@@ -1075,6 +1108,16 @@ mod tests {
             git(&trial.tree.path, &["rev-parse", "origin/main"]).unwrap(),
             git(&clone.path, &["rev-parse", "origin/main"]).unwrap()
         );
+        let upstream = ["rev-parse", "--abbrev-ref", "@{upstream}"];
+        assert_eq!(git(&trial.tree.path, &upstream).unwrap(), "origin/main");
+        assert_eq!(git(&tree.path, &upstream).unwrap(), "origin/main");
+        let read_only = trial.tree.path.join("cache");
+        std::fs::create_dir_all(read_only.join("inner")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
         git(&trial.tree.path, &["tag", "v-trial"]).unwrap();
         git(&trial.tree.path, &["branch", "extra"]).unwrap();
         std::fs::write(trial.tree.path.join("junk.txt"), "x").unwrap();
