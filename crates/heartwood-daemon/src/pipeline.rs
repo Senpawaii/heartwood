@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use heartwood_adapter::{AdapterError, AgentAdapter, RunRequest, RunStatus};
-use heartwood_core::{Autonomy, Effort, Seed, Usage};
+use heartwood_core::{AgentChoice, Autonomy, Effort, Seed, Usage};
 use heartwood_gate::{CheckOutcome, CheckResult, GateReport, run_gate};
 use heartwood_git::{Author, GitError};
 use thiserror::Error;
@@ -86,6 +86,8 @@ pub struct SeedRun {
     /// The last gate report, if the gate ran.
     pub gate: Option<GateReport>,
     pub files: Vec<String>,
+    /// The model and effort used: the seed's, or else the adapter's default.
+    pub agent: AgentChoice,
     /// What the agent said at the end of its last attempt: its own claim, not evidence.
     pub notes: String,
     pub log: Vec<String>,
@@ -115,7 +117,12 @@ pub fn run_seed(
     let tree = clone.create_worktree(&config.work_root, &branch, &seed.repo.base_ref)?;
     let mut log = vec![format!("worktree {} on {branch}", tree.path.display())];
 
+    let defaults = agent.default_choice();
     let mut run = SeedRun {
+        agent: AgentChoice {
+            model: seed.agent.model.clone().or(defaults.model),
+            effort: seed.agent.effort.or(defaults.effort),
+        },
         outcome: Outcome::GateFailed,
         attempts: 0,
         usage: Usage::default(),
@@ -183,8 +190,8 @@ fn drive(
         let outcome = agent.run(&RunRequest {
             prompt: build_prompt(seed, feedback.as_deref()),
             workdir: tree.path.clone(),
-            model: seed.agent.model.clone(),
-            effort: seed.agent.effort,
+            model: run.agent.model.clone(),
+            effort: run.agent.effort,
             max_turns: seed.budget.max_turns,
             max_cost_usd: remaining,
         })?;
@@ -493,8 +500,8 @@ fn pr_body(seed: &Seed, report: &GateReport, run: &SeedRun) -> String {
         body,
         "\n## Run\n\nSeed `{}`, model {}, effort {}, {} attempt(s), cost {}.\n",
         seed.id,
-        seed.agent.model.as_deref().unwrap_or("default"),
-        seed.agent.effort.map_or("default", Effort::as_str),
+        run.agent.model.as_deref().unwrap_or("default"),
+        run.agent.effort.map_or("default", Effort::as_str),
         run.attempts,
         run.usage
             .cost_usd
@@ -511,7 +518,7 @@ mod tests {
     use std::sync::Mutex;
 
     use heartwood_adapter::{Detected, RunOutcome};
-    use heartwood_core::{AgentChoice, Budget, Check, RepoRef};
+    use heartwood_core::{Budget, Check, RepoRef};
 
     use super::*;
     use crate::pr::FakePrOpener;
@@ -550,6 +557,12 @@ mod tests {
     impl AgentAdapter for EditingAgent {
         fn id(&self) -> &'static str {
             "editing"
+        }
+        fn default_choice(&self) -> AgentChoice {
+            AgentChoice {
+                model: Some("usual".into()),
+                effort: Some(Effort::High),
+            }
         }
         fn detect(&self) -> Result<Detected, AdapterError> {
             Ok(Detected {
@@ -758,6 +771,23 @@ mod tests {
         assert_eq!(calls[0].effort, Some(Effort::Medium));
         let opened = prs.opened.lock().unwrap();
         assert!(opened[0].1.body.contains("model opus, effort medium"));
+    }
+
+    #[test]
+    fn what_a_seed_leaves_out_comes_from_the_adapters_default() {
+        let w = world("default-choice");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let mut seed = seed_for(&w, "dc1", &["test", "-f", "done.txt"]);
+        seed.agent.effort = Some(Effort::Low);
+        run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let calls = agent.calls.lock().unwrap();
+        assert_eq!(calls[0].model.as_deref(), Some("usual"));
+        assert_eq!(calls[0].effort, Some(Effort::Low));
+        let opened = prs.opened.lock().unwrap();
+        assert!(opened[0].1.body.contains("model usual, effort low"));
     }
 
     #[test]

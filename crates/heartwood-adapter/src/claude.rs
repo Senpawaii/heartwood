@@ -1,7 +1,7 @@
 use std::process::Command;
 use std::time::Duration;
 
-use heartwood_core::Usage;
+use heartwood_core::{AgentChoice, Effort, Usage};
 use serde::Deserialize;
 
 use crate::{AdapterError, AgentAdapter, Detected, RunOutcome, RunRequest, RunStatus};
@@ -235,6 +235,14 @@ fn parse_result(json: &str) -> Result<RunOutcome, AdapterError> {
 }
 
 impl AgentAdapter for ClaudeCodeAdapter {
+    /// The owner's choice. The alias follows the latest model of the family.
+    fn default_choice(&self) -> AgentChoice {
+        AgentChoice {
+            model: Some("opus".into()),
+            effort: Some(Effort::Medium),
+        }
+    }
+
     fn id(&self) -> &'static str {
         "claude-code"
     }

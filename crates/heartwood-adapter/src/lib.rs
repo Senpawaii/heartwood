@@ -3,7 +3,7 @@ mod fake;
 
 use std::path::{Path, PathBuf};
 
-use heartwood_core::{Effort, Usage};
+use heartwood_core::{AgentChoice, Effort, Usage};
 use thiserror::Error;
 
 pub use claude::ClaudeCodeAdapter;
@@ -67,6 +67,11 @@ pub enum AdapterError {
 /// One agent CLI. Implementations must pass arguments as argv, never through a shell.
 pub trait AgentAdapter {
     fn id(&self) -> &'static str;
+    /// What to use where a seed names no model or effort. It lives here because model names
+    /// belong to one provider. Empty means the CLI's own default.
+    fn default_choice(&self) -> AgentChoice {
+        AgentChoice::default()
+    }
 
     fn detect(&self) -> Result<Detected, AdapterError>;
 

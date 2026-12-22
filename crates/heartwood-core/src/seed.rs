@@ -57,7 +57,8 @@ impl Effort {
     }
 }
 
-/// Which model does the work and how hard. Anything left out uses the agent CLI's own default.
+/// Which model does the work and how hard. Anything left out uses the
+/// adapter's default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentChoice {
