@@ -86,7 +86,7 @@ pub struct SeedRun {
     /// The last gate report, if the gate ran.
     pub gate: Option<GateReport>,
     pub files: Vec<String>,
-    /// The model and effort used: the seed's, or else the adapter's default.
+    /// The model and effort asked for: the seed's, or else the adapter's default.
     pub agent: AgentChoice,
     /// What the agent said at the end of its last attempt: its own claim, not evidence.
     pub notes: String,
@@ -121,7 +121,12 @@ pub fn run_seed(
     let mut run = SeedRun {
         agent: AgentChoice {
             model: seed.agent.model.clone().or(defaults.model),
-            effort: seed.agent.effort.or(defaults.effort),
+            // Effort levels do not carry over between models, so the default one is only for the
+            // default model.
+            effort: seed
+                .agent
+                .effort
+                .or(defaults.effort.filter(|_| seed.agent.model.is_none())),
         },
         outcome: Outcome::GateFailed,
         attempts: 0,
@@ -375,7 +380,9 @@ pub fn build_prompt(seed: &Seed, feedback: Option<&str>) -> String {
         let _ = writeln!(prompt, "- {}: {}", check.name, shell_words(&check.argv));
     }
     prompt.push_str(
-        "\nRules: change files only inside the current directory. Do not run git commit, git push or \
+        "\nIf the repository has a CLAUDE.md, AGENTS.md or CONTRIBUTING.md at its top, read it first and \
+         follow its conventions; where it conflicts with this message, this message wins.\n\
+         \nRules: change files only inside the current directory. Do not run git commit, git push or \
          git checkout: the commit is made for you. Nobody will answer questions. How \
          to reach the goal is up to you, but do only what it asks and keep the change small.\n\
          \nChecking: while you work, run only what covers your change. When you think you are done, \
@@ -416,15 +423,25 @@ fn shell_words(argv: &[String]) -> String {
     argv.iter().map(word).collect::<Vec<_>>().join(" ")
 }
 
-/// Whether the agent used the marker [`build_prompt`] gives it for refusing a goal: the message
-/// begins with the word DECLINED, or with "declined:" in any case. Markdown emphasis is ignored.
-/// Only the beginning counts, so a summary that mentions the word further down does not discard
-/// finished work.
+/// Whether the agent used the marker [`build_prompt`] gives it for refusing a goal: a line that
+/// begins with `DECLINED:`, or a first line that begins with the word and then a dash or nothing.
+/// Markdown emphasis is ignored. Lines in lists and quotes do not count, so a summary can mention
+/// one declined detail without discarding finished work.
 fn declined(notes: &str) -> bool {
-    let start = notes.trim_start_matches(|c: char| c.is_whitespace() || "*_`#".contains(c));
-    let word: String = start.chars().take_while(|c| c.is_alphanumeric()).collect();
-    let after = start[word.len()..].trim_start_matches(['*', '_', '`', ' ']);
-    word == "DECLINED" || (word.eq_ignore_ascii_case("declined") && after.starts_with(':'))
+    let after_marker = |line: &str| {
+        let plain = line.replace(['*', '_', '`', '#'], "");
+        plain
+            .trim()
+            .strip_prefix("DECLINED")
+            .map(|rest| rest.trim_start().to_string())
+    };
+    let mut lines = notes.lines().filter(|line| !line.trim().is_empty());
+    let first = lines.next().and_then(after_marker);
+    first
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '-', '\u{2013}', '\u{2014}']))
+        || lines
+            .filter_map(after_marker)
+            .any(|rest| rest.starts_with(':'))
 }
 
 /// Agent text made safe to show: bounded, and without control characters that could drive a
@@ -500,7 +517,7 @@ fn pr_body(seed: &Seed, report: &GateReport, run: &SeedRun) -> String {
     }
     let _ = write!(
         body,
-        "\n## Run\n\nSeed `{}`, model {}, effort {}, {} attempt(s), cost {}.\n",
+        "\n## Run\n\nSeed `{}`, asked for model {} and effort {}, {} attempt(s), cost {}.\n",
         seed.id,
         run.agent.model.as_deref().unwrap_or("default"),
         run.agent.effort.map_or("default", Effort::as_str),
@@ -772,7 +789,7 @@ mod tests {
         assert_eq!(calls[0].model.as_deref(), Some("opus"));
         assert_eq!(calls[0].effort, Some(Effort::Medium));
         let opened = prs.opened.lock().unwrap();
-        assert!(opened[0].1.body.contains("model opus, effort medium"));
+        assert!(opened[0].1.body.contains("model opus and effort medium"));
     }
 
     #[test]
@@ -789,7 +806,17 @@ mod tests {
         assert_eq!(calls[0].model.as_deref(), Some("usual"));
         assert_eq!(calls[0].effort, Some(Effort::Low));
         let opened = prs.opened.lock().unwrap();
-        assert!(opened[0].1.body.contains("model usual, effort low"));
+        assert!(opened[0].1.body.contains("model usual and effort low"));
+    }
+
+    #[test]
+    fn a_seed_that_names_another_model_does_not_get_the_default_models_effort() {
+        let w = world("other-model");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let mut seed = seed_for(&w, "om1", &["true"]);
+        seed.agent.model = Some("other".into());
+        run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert_eq!(agent.calls.lock().unwrap()[0].effort, None);
     }
 
     #[test]
@@ -836,7 +863,7 @@ mod tests {
         for yes in [
             "DECLINED: x",
             "\n**DECLINED:** x",
-            "**Declined**: x",
+            "I looked into this.\n\nDECLINED: too risky",
             "`DECLINED:` x",
             "## DECLINED\n\nIt contradicts the code",
             "DECLINED - too risky",
@@ -846,7 +873,8 @@ mod tests {
         for no in [
             "",
             "Done.\n- DECLINED: renaming the helper, out of scope",
-            "DECLINEDX: no such word",
+            "DECLINED nothing; all three files are updated",
+            "## DECLINED items\nNone",
             "Declined to rename the helper; the goal is done",
             "> DECLINED: quoted",
         ] {

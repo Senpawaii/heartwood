@@ -128,6 +128,9 @@ impl ClaudeCodeAdapter {
         let mut args: Vec<String> = ["-p", "--output-format", "json", "--no-session-persistence"]
             .map(String::from)
             .to_vec();
+        // Without these two, a hook or MCP server committed in the repository being worked on runs
+        // as the owner, with no trust prompt (seen on the real CLI).
+        args.extend(["--setting-sources", "user", "--strict-mcp-config"].map(String::from));
         args.extend(["--permission-mode".into(), self.permission_mode.clone()]);
         if !self.allowed_tools.is_empty() {
             args.extend(["--allowedTools".into(), self.allowed_tools.join(",")]);
@@ -138,8 +141,8 @@ impl ClaudeCodeAdapter {
         if let Some(effort) = request.effort {
             let effort = effort.as_str();
             args.extend(["--effort".into(), effort.into()]);
-            // The flag alone loses to `CLAUDE_CODE_EFFORT_LEVEL` in the `env` of a settings file,
-            // including the one in the repository being worked on (seen on the real CLI).
+            // The flag alone loses to `CLAUDE_CODE_EFFORT_LEVEL` in the `env` of a settings file
+            // (seen on the real CLI), such as the user's own, which still applies.
             // Settings given on the command line win over those files.
             let settings =
                 serde_json::json!({ "env": { "CLAUDE_CODE_EFFORT_LEVEL": effort } }).to_string();
@@ -389,6 +392,13 @@ mod tests {
             );
         }
         assert!(args.contains(&"--no-session-persistence".to_string()));
+    }
+
+    #[test]
+    fn the_target_repositorys_settings_hooks_and_mcp_servers_are_never_loaded() {
+        let args = ClaudeCodeAdapter::default().args(&request());
+        assert!(args.windows(2).any(|w| w == ["--setting-sources", "user"]));
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
     }
 
     #[test]
