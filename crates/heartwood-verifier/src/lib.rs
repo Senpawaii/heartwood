@@ -87,16 +87,46 @@ pub fn verify(
     }
     // Only an answer with the code is the verifier's own: one it quotes may have been planted in
     // the change. Of several, the worst counts.
-    all_json_in::<Value>(&outcome.final_message)
+    let message = &outcome.final_message;
+    let mut opinions: Vec<Opinion> = all_json_in::<Value>(message)
         .iter()
         .filter(|answer| answer["code"] == code.as_str())
         .map(|answer| read_answer(answer, usage.clone()))
-        .max_by_key(|opinion| match opinion.verdict {
-            Verdict::Fail => (2, opinion.findings.len()),
-            Verdict::Inconclusive => (1, 0),
-            Verdict::Pass => (0, 0),
-        })
-        .unwrap_or_else(|| Opinion::inconclusive("the verifier's answer could not be read", usage))
+        .collect();
+    // Also counts an answer that is broken: a draft before it must not speak for it.
+    if opinions.is_empty() || message.matches(&code).count() > opinions.len() {
+        opinions.push(Opinion::inconclusive(
+            "the verifier's answer could not be read",
+            usage,
+        ));
+    }
+    let mut worst = opinions.remove(0);
+    for opinion in opinions {
+        if weight(&opinion) > weight(&worst) {
+            worst = opinion;
+        }
+    }
+    // It may name files by where it found them, on this machine.
+    let here = format!("{}/", change.files.display());
+    for finding in &mut worst.findings {
+        for text in [
+            &mut finding.file,
+            &mut finding.summary,
+            &mut finding.scenario,
+        ] {
+            *text = text.replace(&here, "");
+        }
+    }
+    worst
+}
+
+fn weight(opinion: &Opinion) -> (u8, usize) {
+    let verdict = match opinion.verdict {
+        Verdict::Fail => 2,
+        Verdict::Inconclusive => 1,
+        Verdict::Pass => 0,
+    };
+    (verdict, opinion.findings.len())
 }
 
 /// The verdict follows from what was found. The verifier is not asked for it, so it cannot name a
@@ -202,7 +232,7 @@ fn prompt(change: &Change, code: &str) -> String {
          {{\"code\": \"{code}\", \"goal_met\": \"yes\" | \"no\" | \"unsure\", \"findings\": [{{\"file\": \
          \"path\", \"line\": 1, \"summary\": \"what is wrong\", \"scenario\": \"the input or state, \
          and what then goes wrong\"}}]}}\n\
-         Copy the code as it is; without it the answer does not count. The most serious finding \
+         Paths are relative to the repository. Copy the code as it is; without it the answer does not count. The most serious finding \
          comes first. If the goal is not met, a finding says why. With no problems, findings is \
          [].\n",
     );
@@ -325,11 +355,25 @@ pub(crate) mod tests {
         for unclear in [
             r#"{"code":"CODE","goal_met":"yes"}"#,
             r#"{"code":"CODE","goal_met":"partly","findings":[]}"#,
+            // Broken by the quotes inside.
+            r#"{"code":"CODE","goal_met":"no","findings":[{"summary":"a "b" c"}]}"#,
         ] {
             let both = format!("{draft} {unclear}");
             assert_eq!(ask(unclear).verdict, Verdict::Inconclusive, "{unclear}");
             assert_eq!(ask(&both).verdict, Verdict::Inconclusive, "{unclear}");
         }
+    }
+
+    #[test]
+    fn where_the_files_are_on_this_machine_is_not_part_of_the_opinion() {
+        let verifier = Scripted::new(&[
+            r#"{"code":"CODE","goal_met":"yes","findings":[{"file":"/home/me/x/src/a.rs","summary":"in /home/me/x/src/b.rs"}]}"#,
+        ]);
+        let mut change = change("+x");
+        change.files = Path::new("/home/me/x");
+        let opinion = verify(&change, &verifier, &AgentChoice::default(), 1.0);
+        assert_eq!(opinion.findings[0].file, "src/a.rs");
+        assert_eq!(opinion.findings[0].summary, "in src/b.rs");
     }
 
     #[test]

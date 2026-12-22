@@ -90,11 +90,16 @@ fn eval(set: &str, work_root: &str, agent: &[String]) -> ExitCode {
             let judge = ClaudeCodeAdapter::read_only().with_default_model("haiku");
             let results = run_eval(&cases, folder, &work_root, &verifier, &choice, &judge)
                 .map_err(|e| e.to_string())?;
-            print!("{results}");
             let file = work_root.join(format!("eval-{}.json", std::process::id()));
             let text = serde_json::to_string_pretty(&results).map_err(|e| e.to_string())?;
             std::fs::write(&file, text).map_err(|e| e.to_string())?;
-            println!("full answers  {}", file.display());
+            // After the file, and not `print!`: the answers are paid for, and must not be lost
+            // because nobody reads this any more.
+            let _ = write!(
+                std::io::stdout(),
+                "{results}full answers  {}\n",
+                file.display()
+            );
             Ok(())
         });
     match result {

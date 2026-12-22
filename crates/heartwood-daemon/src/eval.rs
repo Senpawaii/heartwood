@@ -38,6 +38,7 @@ pub fn run_eval(
                     // because the verifier sees it.
                     let place = work_root
                         .join("verify")
+                        .join("eval")
                         .join(format!("{}-{at}", std::process::id()));
                     let edits = case.patch.as_ref().map(|patch| folder.join(patch));
                     let snapshot = clone.snapshot(&place, &case.base, &case.head, edits.as_deref());

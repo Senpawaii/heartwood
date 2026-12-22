@@ -4,6 +4,7 @@
 //! Every git call goes through [`git`]: argv with no shell, never prompting for credentials,
 //! never running `ext::` transports, never running hooks, and always with a deadline.
 
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -281,6 +282,59 @@ pub struct Revert {
     pub at: i64,
 }
 
+/// Numbers the snapshots of this process.
+static SNAPSHOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Longer than any verifier may take, so what is older belongs to nobody.
+const SNAPSHOT_LIFE: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn delete_old(folder: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let age = entry
+            .metadata()
+            .and_then(|data| data.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|age| age > SNAPSHOT_LIFE) {
+            let _ = delete_tree(&entry.path());
+        }
+    }
+}
+
+/// What is staged in the worktree at `path`, against `base`, without hiding anything: git would
+/// show a file as binary, without its content, because of one NUL byte or a line in
+/// `.gitattributes`. Files that really are binary are listed at the end instead.
+fn full_diff(path: &Path, base: &str) -> Result<String, GitError> {
+    let options = ["diff", "--cached", "--no-renames", "--no-ext-diff"];
+    let counts = git(path, &[&options[..], &["--numstat", "-z", base]].concat())?;
+    let mut binary = Vec::new();
+    for name in counts
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("-\t-\t"))
+    {
+        // As it is now, or as it was if it was deleted.
+        let content = git(path, &["show", &format!(":{name}")])
+            .or_else(|_| git(path, &["show", &format!("{base}:{name}")]))?;
+        // Bytes that are not text come back as U+FFFD.
+        let odd = content.chars().filter(|c| *c == '\u{fffd}').count();
+        if odd * 20 > content.chars().count() {
+            binary.push(name);
+        }
+    }
+    let excluded: Vec<String> = binary
+        .iter()
+        .map(|name| format!(":(top,exclude,literal){name}"))
+        .collect();
+    let mut args = options.to_vec();
+    args.extend(["--no-color", "--no-textconv", "--text", base, "--", ":/"]);
+    args.extend(excluded.iter().map(String::as_str));
+    let mut diff = git(path, &args)?;
+    for name in binary {
+        let _ = write!(diff, "\nBinary file changed, content not shown: {name:?}");
+    }
+    Ok(diff)
+}
+
 /// The files of one commit in a folder of their own, without the repository they came from: nothing
 /// in it tells what happened to them later. Deleted when dropped.
 #[derive(Debug)]
@@ -323,7 +377,10 @@ impl SharedClone {
         let _guard = lock(self.path.parent().unwrap_or(&self.path))?;
         self.ensure_commit(base)?;
         self.ensure_commit(head)?;
-        // Left by a run that was killed.
+        // Left by runs that were killed.
+        if let Some(parent) = path.parent() {
+            delete_old(parent);
+        }
         delete_tree(path)
             .and_then(|()| std::fs::create_dir_all(path.parent().unwrap_or(path)))
             .map_err(|error| {
@@ -346,20 +403,7 @@ impl SharedClone {
         if let Some(edits) = edits {
             git(path, &["apply", "--index", &edits.to_string_lossy()])?;
         }
-        snapshot.diff = git(
-            path,
-            &[
-                "diff",
-                "--cached",
-                "--no-color",
-                // Shows every file as text. Otherwise a line in `.gitattributes` or one NUL byte
-                // would replace the content of a file with "Binary files differ".
-                "--text",
-                "--no-ext-diff",
-                "--no-textconv",
-                base,
-            ],
-        )?;
+        snapshot.diff = full_diff(path, base)?;
         // The pointer to the repository, and what it points to. Not `git worktree prune`: that
         // would also take the data of a seed at work whose agent damaged its pointer.
         let git_dir = git(path, &["rev-parse", "--absolute-git-dir"])?;
@@ -905,7 +949,13 @@ impl Worktree {
         let path = root
             .join("verify")
             .join(name)
-            .join(folder_name(&self.branch));
+            // Its own, because a later run of the same seed may start while this one is read.
+            .join(format!(
+                "{}-{}-{}",
+                folder_name(&self.branch),
+                std::process::id(),
+                SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
         clone.snapshot(&path, &self.start, &self.head()?, None)
     }
 
@@ -1419,6 +1469,8 @@ mod tests {
         // Must not hide the content of the change.
         std::fs::write(tree.path.join(".gitattributes"), "*.txt -diff\n").unwrap();
         std::fs::write(tree.path.join("nul.js"), "/*\0*/ hidden()\n").unwrap();
+        let picture: Vec<u8> = (0..=255).cycle().take(4000).collect();
+        std::fs::write(tree.path.join("odd [name].png"), picture).unwrap();
         let paths = tree.changed_files().unwrap();
         tree.commit_paths("x", &Author::default(), &paths).unwrap();
         // Another seed's agent deleted its pointer file. That must stay harmless.
@@ -1432,6 +1484,12 @@ mod tests {
         let snapshot = tree.snapshot(&f.root).unwrap();
         assert!(snapshot.diff.contains("+two") && snapshot.diff.contains("new.txt"));
         assert!(snapshot.diff.contains("hidden()"));
+        assert!(
+            snapshot
+                .diff
+                .contains(r#"content not shown: "odd [name].png""#)
+        );
+        assert!(!snapshot.diff.contains('\u{fffd}'), "{}", snapshot.diff);
         other.head().unwrap();
         assert!(!snapshot.path.join(".git").exists());
         assert!(!snapshot.path.join("later.txt").exists());
@@ -1440,7 +1498,13 @@ mod tests {
             std::fs::read_to_string(path.join("a.txt")).unwrap(),
             "two\n"
         );
+        // Two at once do not share a folder.
+        let second = tree.snapshot(&f.root).unwrap();
+        assert_ne!(second.path, path);
+        drop(second);
+        assert!(path.exists());
         // One left by a run that was killed, even while git was making it, does not block the next.
+        let head = tree.head().unwrap();
         std::mem::forget(snapshot);
         std::fs::remove_dir_all(&path).unwrap();
         let target = path.to_str().unwrap();
@@ -1449,8 +1513,15 @@ mod tests {
             &["worktree", "add", "--detach", "--lock", target],
         )
         .unwrap();
-        drop(tree.snapshot(&f.root).unwrap());
-        assert!(!path.exists());
+        let old = path.with_file_name("old");
+        std::fs::create_dir(&old).unwrap();
+        let long_ago = std::time::SystemTime::now() - 2 * SNAPSHOT_LIFE;
+        std::fs::File::open(&old)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        drop(clone.snapshot(&path, &tree.start, &head, None).unwrap());
+        assert!(!path.exists() && !old.exists());
         assert_eq!(
             git(&clone.path, &["worktree", "list"])
                 .unwrap()
@@ -1466,7 +1537,6 @@ mod tests {
             "--- a/new.txt\n+++ b/new.txt\n@@ -1 +1 @@\n-new\n+broken\n",
         )
         .unwrap();
-        let head = tree.head().unwrap();
         let broken = clone
             .snapshot(&path, &tree.start, &head, Some(&edits))
             .unwrap();
