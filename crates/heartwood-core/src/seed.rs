@@ -1,12 +1,26 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// What a check must do on the untouched repository, before the agent starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Before {
+    /// Something the work must not break, such as the test suite. If it already fails, the setup
+    /// is broken and the agent could never pass it.
+    #[default]
+    Passes,
+    /// Proof of the goal. If it already passes, it cannot show that the work was done.
+    Fails,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
     pub name: String,
     /// Program and arguments, run without a shell. The check passes when it exits 0.
     pub argv: Vec<String>,
+    #[serde(default)]
+    pub before: Before,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,6 +280,7 @@ mod tests {
             done_when: vec![Check {
                 name: "lint".into(),
                 argv: vec!["pnpm".into(), "lint".into()],
+                before: Before::Passes,
             }],
             constraints: vec![],
             repo: RepoRef {
@@ -399,6 +414,7 @@ mod tests {
         s.done_when = vec![Check {
             name: String::new(),
             argv: vec![],
+            before: Before::Passes,
         }];
         s.budget = Budget {
             max_cost_usd: Some(0.0),

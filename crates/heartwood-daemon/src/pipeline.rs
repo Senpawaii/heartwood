@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use heartwood_adapter::{AdapterError, AgentAdapter, RunRequest, RunStatus};
-use heartwood_core::{AgentChoice, Autonomy, Effort, Seed, Usage};
+use heartwood_core::{AgentChoice, Autonomy, Before, Effort, Seed, Usage};
 use heartwood_gate::{CheckOutcome, CheckResult, GateReport, run_gate};
 use heartwood_git::{Author, GitError};
 use thiserror::Error;
@@ -58,6 +58,9 @@ pub enum Outcome {
     PrOpened { url: String },
     /// The checks still failed after every attempt. Nothing was pushed.
     GateFailed,
+    /// The untouched repository did not behave as the seed says, so the agent was never started
+    /// and nothing was spent on it.
+    NotReady { reason: String },
     /// The agent changed nothing. Nothing was pushed.
     NoChanges,
     /// The agent said the goal should not be done as asked (already true, contradicts the code,
@@ -129,7 +132,14 @@ pub fn run_seed(
     };
     // An error after the agent started must not lose what was spent or what happened, so it
     // becomes an outcome of a run that still carries its usage and log.
-    if let Err(error) = drive(seed, agent, prs, config, &tree, &mut run, &mut log) {
+    let result = baseline(seed, config, &tree, &mut log).and_then(|problem| match problem {
+        Some(reason) => {
+            run.outcome = Outcome::NotReady { reason };
+            Ok(())
+        }
+        None => drive(seed, agent, prs, config, &tree, &mut run, &mut log),
+    });
+    if let Err(error) = result {
         log.push(format!("error:\n{}", quoted(&error.to_string())));
         run.outcome = Outcome::Errored {
             message: error.to_string(),
@@ -161,13 +171,6 @@ fn drive(
     run: &mut SeedRun,
     log: &mut Vec<String>,
 ) -> Result<(), PipelineError> {
-    // Before anything is paid for: the file would make every run look like a refusal.
-    if declined(&tree.path).is_some() {
-        return Err(PipelineError::Unsupported(format!(
-            "the repository already contains {DECLINED_FILE}, which the agent creates to refuse a goal: remove it from {}",
-            seed.repo.base_ref
-        )));
-    }
     agent.prepare(&tree.path)?;
     let mut feedback: Option<String> = None;
     let mut stopped_early: Option<String> = None;
@@ -276,6 +279,104 @@ fn drive(
     }
 
     publish(seed, tree, run, config, prs, log)
+}
+
+/// Runs the checks on the untouched repository, before anything is paid for. Returns what is
+/// wrong, if the agent could not succeed or its success would prove nothing.
+///
+/// In a throwaway clone at the same commit: output of a build of the old code, or a tag a check
+/// creates, would otherwise reach the agent's worktree and change what its checks say.
+fn baseline(
+    seed: &Seed,
+    config: &PipelineConfig,
+    worktree: &heartwood_git::Worktree,
+    log: &mut Vec<String>,
+) -> Result<Option<String>, PipelineError> {
+    let trial = worktree.trial(&config.work_root)?;
+    let tree = &trial.tree;
+    // The file would make every run look like a refusal.
+    if declined(&tree.path).is_some() {
+        return Ok(Some(format!(
+            "the repository already contains {DECLINED_FILE}, which the agent creates to refuse a goal: remove it from {}",
+            seed.repo.base_ref
+        )));
+    }
+    let mut problems = Vec::new();
+    // Goal checks last. They are expected to stop halfway here, which must not disturb the others;
+    // and if the output of the others is enough to make one pass, it proves nothing. Known limit:
+    // with several goal checks, what one leaves behind can affect the next.
+    let (others, goal): (Vec<_>, Vec<_>) = seed
+        .done_when
+        .iter()
+        .partition(|check| check.before == Before::Passes);
+    for check in others.into_iter().chain(goal) {
+        let report = run_gate(
+            std::slice::from_ref(check),
+            &tree.path,
+            config.check_timeout,
+        );
+        let Some(result) = report.results.first() else {
+            continue;
+        };
+        let missing_program = matches!(result.outcome, CheckOutcome::NotRunnable { .. })
+            && !check
+                .argv
+                .first()
+                .is_some_and(|program| could_be_created(program));
+        let problem = match (check.before, &result.outcome) {
+            (Before::Passes, CheckOutcome::Passed) => None,
+            (Before::Passes, outcome) => Some(format!(
+                "check {:?} does not pass before any change ({outcome}): fix the repository or this machine, or set \"before\": \"fails\" if passing it is the goal",
+                check.name
+            )),
+            (Before::Fails, CheckOutcome::Passed) => Some(format!(
+                "check {:?} already passes before any change, once the other checks have run: the goal is already met, or the check does not test it",
+                check.name
+            )),
+            (Before::Fails, outcome) if missing_program => Some(format!(
+                "check {:?} cannot run on this machine ({outcome}): install its program",
+                check.name
+            )),
+            // Any other failure is accepted, a hang or a missing script too: ending it may be the
+            // goal. The output is logged below, so a failure for the wrong reason can be seen.
+            (Before::Fails, _) => None,
+        };
+        log.push(format!("before, check {}: {}", result.name, result.outcome));
+        if result.outcome != CheckOutcome::Passed && !result.output_tail.is_empty() {
+            log.push(quoted(&result.output_tail));
+        }
+        problems.extend(problem);
+        match tree.verify_branch() {
+            Ok(()) => {}
+            Err(GitError::Invalid(_)) => {
+                return Ok(Some(format!(
+                    "check {:?} switches the branch or rewrites the history of the worktree it runs in, and the agent would be blamed for it: make it leave git alone",
+                    check.name
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if problems.is_empty() {
+        if !proves_goal(seed) {
+            log.push(NO_PROOF.into());
+        }
+        return Ok(None);
+    }
+    Ok(Some(problems.join("; ")))
+}
+
+/// Whether the program is a path inside the repository, so that adding, building or repairing it
+/// may be the goal. When in doubt the answer is yes: a seed refused by mistake can never run,
+/// while one accepted by mistake costs an attempt or two, and the log shows why the check failed.
+fn could_be_created(program: &str) -> bool {
+    program.contains('/') && !program.starts_with('/') && !program.contains("..")
+}
+
+const NO_PROOF: &str = "No check failed before the work, so the checks show that nothing broke, not that the goal was met.";
+
+fn proves_goal(seed: &Seed) -> bool {
+    seed.done_when.iter().any(|c| c.before == Before::Fails)
 }
 
 /// Runs the gate on the agent's work and puts back everything the checks did to the tree.
@@ -524,6 +625,9 @@ fn pr_body(seed: &Seed, report: &GateReport, run: &SeedRun) -> String {
             result.name, result.duration_ms
         );
     }
+    if !proves_goal(seed) {
+        let _ = writeln!(body, "\n{NO_PROOF}");
+    }
     let _ = write!(body, "\n## Changed files ({})\n\n", run.files.len());
     for file in run.files.iter().take(50) {
         // The agent chooses file names, so one must not be able to end the code span and add text.
@@ -723,6 +827,22 @@ mod tests {
         World { root, origin }
     }
 
+    /// Commits an executable file to `main` on the origin.
+    fn add_to_origin(w: &World, name: &str, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = w.root.join("add-file");
+        let _ = std::fs::remove_dir_all(&dir);
+        git(
+            &w.root,
+            &["clone", "-q", w.origin.to_str().unwrap(), "add-file"],
+        );
+        std::fs::write(dir.join(name), content).unwrap();
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "x"]);
+        git(&dir, &["push", "-q", "origin", "HEAD:main"]);
+    }
+
     fn seed_for(world: &World, id: &str, check: &[&str]) -> Seed {
         Seed {
             id: id.into(),
@@ -730,6 +850,11 @@ mod tests {
             done_when: vec![Check {
                 name: "has-file".into(),
                 argv: check.iter().map(|s| (*s).to_string()).collect(),
+                before: if check == ["true"] {
+                    Before::Passes
+                } else {
+                    Before::Fails
+                },
             }],
             constraints: vec!["keep it small".into()],
             repo: RepoRef {
@@ -901,24 +1026,7 @@ mod tests {
     #[test]
     fn a_repository_that_already_has_the_decline_file_is_refused_before_the_agent_runs() {
         let w = world("preexisting");
-        let seed_dir = w.root.join("add-file");
-        let git = |dir: &Path, args: &[&str]| {
-            let ok = Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                .args(args)
-                .current_dir(dir)
-                .output()
-                .unwrap();
-            assert!(ok.status.success(), "{ok:?}");
-        };
-        git(
-            &w.root,
-            &["clone", "-q", w.origin.to_str().unwrap(), "add-file"],
-        );
-        std::fs::write(seed_dir.join(DECLINED_FILE), "old").unwrap();
-        git(&seed_dir, &["add", "."]);
-        git(&seed_dir, &["commit", "-qm", "x"]);
-        git(&seed_dir, &["push", "-q", "origin", "HEAD:main"]);
+        add_to_origin(&w, DECLINED_FILE, "old");
         let agent = EditingAgent::new(0.1, |_, _| {});
         let run = run_seed(
             &seed_for(&w, "pe1", &["true"]),
@@ -928,7 +1036,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(&run.outcome, Outcome::Errored { message } if message.contains(DECLINED_FILE)),
+            matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains(DECLINED_FILE)),
             "{:?}",
             run.outcome
         );
@@ -994,6 +1102,170 @@ mod tests {
         let text = quoted("ok\tgo\npull request: https://evil\u{1b}[2J");
         assert_eq!(text, "  | ok\tgo\n  | pull request: https://evil[2J");
         assert!(quoted(&"x".repeat(9000)).len() < 4100);
+    }
+
+    #[test]
+    fn a_repository_that_already_fails_a_check_stops_before_the_agent_is_paid() {
+        let w = world("broken");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let mut seed = seed_for(&w, "br1", &["sh", "-c", "echo SETUP-IS-BROKEN; exit 1"]);
+        seed.done_when[0].before = Before::Passes;
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert!(
+            matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains("before any change")),
+            "{:?}",
+            run.outcome
+        );
+        assert!(agent.calls.lock().unwrap().is_empty());
+        assert_eq!(run.attempts, 0);
+        assert!(run.log.iter().any(|l| l.contains("SETUP-IS-BROKEN")));
+    }
+
+    #[test]
+    fn a_goal_check_that_already_passes_or_cannot_run_stops_before_the_agent_is_paid() {
+        let w = world("vacuous");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        for (id, argv, expected) in [
+            ("va1", vec!["test", "-d", "."], "already passes"),
+            ("va2", vec!["no-such-program-here"], "install its program"),
+            ("va3", vec!["/no/such/tool"], "install its program"),
+        ] {
+            let seed = seed_for(&w, id, &argv);
+            let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+            assert!(
+                matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains(expected)),
+                "{:?}",
+                run.outcome
+            );
+        }
+        assert!(agent.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_goal_may_be_to_create_the_script_that_checks_it() {
+        let w = world("new-script");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("check.sh");
+            std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        });
+        let seed = seed_for(&w, "ns1", &["./check.sh"]);
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert!(
+            matches!(run.outcome, Outcome::PrOpened { .. }),
+            "{:?}",
+            run.log
+        );
+    }
+
+    #[test]
+    fn a_goal_check_that_other_checks_make_pass_proves_nothing() {
+        let w = world("byproduct");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let mut seed = seed_for(&w, "by1", &["test", "-f", "ignored/report"]);
+        seed.done_when.push(Check {
+            name: "build".into(),
+            argv: [
+                "sh",
+                "-c",
+                "mkdir -p ignored && echo '*' > ignored/.gitignore && echo x > ignored/report",
+            ]
+            .map(String::from)
+            .to_vec(),
+            before: Before::Passes,
+        });
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert!(
+            matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains("once the other checks have run")),
+            "{:?}",
+            run.outcome
+        );
+        assert!(agent.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_goal_check_that_stops_halfway_does_not_disturb_the_other_checks() {
+        let w = world("halfway");
+        add_to_origin(&w, ".gitignore", "cache/\n");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let step = |name: &str, script: &str| Check {
+            name: name.into(),
+            argv: ["sh", "-c", script].map(String::from).to_vec(),
+            before: Before::Passes,
+        };
+        let mut seed = seed_for(&w, "hw1", &["true"]);
+        seed.done_when = vec![
+            step("build", "echo x > built.txt"),
+            step(
+                "goal",
+                "mkdir -p cache; echo x > cache/half; echo x > half.txt; exit 1",
+            ),
+            step(
+                "uses the build",
+                "test -e built.txt && ! test -e half.txt && ! test -e cache/half",
+            ),
+        ];
+        seed.done_when[1].before = Before::Fails;
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert_eq!(run.outcome, Outcome::NoChanges, "{:?}", run.log);
+    }
+
+    #[test]
+    fn a_check_that_leaves_the_branch_is_found_before_the_agent_is_paid() {
+        let w = world("switcher");
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let mut seed = seed_for(&w, "sw1", &["git", "checkout", "-q", "--detach"]);
+        seed.done_when[0].before = Before::Passes;
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert!(
+            matches!(&run.outcome, Outcome::NotReady { reason } if reason.contains("leave git alone")),
+            "{:?}",
+            run.outcome
+        );
+        assert!(agent.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn nothing_the_trial_run_leaves_behind_reaches_the_agent() {
+        let w = world("trial");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            let seen: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with("trial"))
+                .collect();
+            assert!(seen.is_empty(), "{seen:?}");
+        });
+        // One plain file, and one hidden by an ignore rule.
+        let script = "mkdir trial-out && echo '*' > trial-out/.gitignore && echo x > trial.txt";
+        let mut seed = seed_for(&w, "tr1", &["sh", "-c", script]);
+        seed.done_when[0].before = Before::Passes;
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert_eq!(run.outcome, Outcome::NoChanges, "{:?}", run.log);
+        // And it can be run again: the trial's own folder and branch are gone too.
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert_eq!(run.outcome, Outcome::NoChanges, "{:?}", run.log);
+    }
+
+    #[test]
+    fn the_pr_says_when_no_check_proves_the_goal() {
+        let w = world("no-proof");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        run_seed(&seed_for(&w, "np1", &["true"]), &agent, &prs, &config(&w)).unwrap();
+        run_seed(
+            &seed_for(&w, "np2", &["test", "-f", "done.txt"]),
+            &agent,
+            &prs,
+            &config(&w),
+        )
+        .unwrap();
+        let opened = prs.opened.lock().unwrap();
+        assert!(opened[0].1.body.contains(NO_PROOF));
+        assert!(!opened[1].1.body.contains(NO_PROOF));
     }
 
     #[test]
@@ -1257,7 +1529,8 @@ mod tests {
         let agent = EditingAgent::new(0.1, |_, dir| {
             std::fs::write(dir.join("done.txt"), "unformatted").unwrap();
         });
-        let seed = seed_for(&w, "rw1", &["sh", "-c", "echo formatted > done.txt"]);
+        let mut seed = seed_for(&w, "rw1", &["sh", "-c", "echo formatted > done.txt"]);
+        seed.done_when[0].before = Before::Passes;
         let prs = FakePrOpener::default();
         let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
         assert_eq!(run.outcome, Outcome::GateFailed, "{:?}", run.log);

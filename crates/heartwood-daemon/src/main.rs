@@ -101,9 +101,11 @@ fn run(path: &str, work_root: &str) -> ExitCode {
             println!(
                 "attempts {}, cost {}",
                 run.attempts,
-                run.usage
-                    .cost_usd
-                    .map_or("unknown".to_string(), |c| format!("${c:.2}"))
+                match run.usage.cost_usd {
+                    Some(cost) => format!("${cost:.2}"),
+                    None if run.attempts == 0 => "$0.00".to_string(),
+                    None => "unknown".to_string(),
+                }
             );
             match run.outcome {
                 Outcome::PrOpened { url } => {
