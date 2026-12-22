@@ -778,9 +778,11 @@ fn safe_to_show(c: char) -> bool {
                 | '\u{200e}'
                 | '\u{200f}'
                 | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'
+                | '\u{2060}'..='\u{2064}'
                 | '\u{2066}'..='\u{2069}'
                 | '\u{feff}'
+                // Tags: a whole hidden alphabet, able to carry text that only a program sees.
+                | '\u{e0000}'..='\u{e007f}'
         )
 }
 
@@ -1336,7 +1338,7 @@ mod tests {
     #[test]
     fn hidden_direction_characters_are_removed() {
         let hidden = "\u{61c}\u{200b}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\
-                      \u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{feff}";
+                      \u{2060}\u{2063}\u{2066}\u{2067}\u{2068}\u{2069}\u{feff}\u{e0041}";
         let kept = "a\u{200c}b\u{200d}c";
         let text = printable(&format!("x{hidden}{kept}\n\ty"));
         assert_eq!(text, format!("x{kept}\n\ty"));
@@ -1347,7 +1349,14 @@ mod tests {
             std::fs::write(dir.join(&name), "x").unwrap();
         });
         let prs = FakePrOpener::default();
-        run_seed(&seed_for(&w, "hi1", &["true"]), &agent, &prs, &config(&w)).unwrap();
+        run_seed(
+            &seed_for(&w, "hi1", &["true"]),
+            &agent,
+            &prs,
+            &rings(),
+            &config(&w),
+        )
+        .unwrap();
         let body = prs.opened.lock().unwrap()[0].1.body.clone();
         assert!(body.contains(&format!("- `x{kept}.txt`\n")), "{body:?}");
     }
