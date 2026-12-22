@@ -6,7 +6,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -63,6 +62,9 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, GitError> {
             "core.fsmonitor=false",
             "-c",
             "core.pager=cat",
+            // Would print signature checks in between what we read.
+            "-c",
+            "log.showSignature=false",
         ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -145,14 +147,20 @@ pub struct SharedClone {
     pub path: PathBuf,
 }
 
-/// One daemon process owns a work root, so a process-wide lock is enough to keep two seeds for
-/// the same repository from cloning, fetching and adding worktrees on top of each other.
-static CLONE_LOCK: Mutex<()> = Mutex::new(());
+/// Keeps two seeds for the same repository, in this process or another, from cloning, fetching
+/// and adding worktrees on top of each other. `dir` holds the clones. Released when dropped, and
+/// by the system if the process dies.
+fn lock(dir: &Path) -> Result<Lock, GitError> {
+    // A file lock is per open file, so threads of one process wait for each other too.
+    let path = dir.join(".lock");
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::File::create(&path))
+        .and_then(|file| file.lock().map(|()| Lock { _file: file }))
+        .map_err(|error| GitError::Invalid(format!("could not lock {}: {error}", path.display())))
+}
 
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    CLONE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+struct Lock {
+    _file: std::fs::File,
 }
 
 /// Clones `url` under `root/repos/` the first time, otherwise fetches. `url` must already have
@@ -160,9 +168,8 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 /// The clone is made in a temporary directory and renamed, so an interrupted clone never leaves
 /// a half-populated repository that later runs would take for a good one.
 pub fn ensure_clone(root: &Path, url: &str) -> Result<SharedClone, GitError> {
-    let _guard = lock();
     let repos = root.join("repos");
-    std::fs::create_dir_all(&repos).map_err(GitError::Spawn)?;
+    let _guard = lock(&repos)?;
     let path = repos.join(fingerprint(url));
     if path.join(".git").exists() {
         let origin =
@@ -200,10 +207,18 @@ pub struct Worktree {
 
 fn says_it_reverts(message: &str, commit: &str, pull_request: &str, title: &str) -> bool {
     let subject = message.lines().next().unwrap_or_default();
-    let by_title = subject
-        .strip_prefix(&format!("Revert \"{title}\""))
-        // GitHub adds the number of the pull request that did the revert.
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" (#"));
+    // A squash merge adds the pull request's number to its title; the revert may be named after
+    // the title without it.
+    let number = pull_request.rsplit_once('#').map_or("", |(_, n)| n);
+    let bare = title
+        .strip_suffix(&format!(" (#{number})"))
+        .unwrap_or(title);
+    let by_title = [title, bare].iter().any(|title| {
+        subject
+            .strip_prefix(&format!("Revert \"{title}\""))
+            // GitHub adds the number of the pull request that did the revert.
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" (#"))
+    });
     by_title
         || message.lines().any(|line| {
             let by_hash = line
@@ -247,6 +262,11 @@ impl SharedClone {
             return Err(GitError::Invalid(format!("{commit:?} is not a commit")));
         }
         let title = git(&self.path, &["show", "-s", "--format=%s", commit])?;
+        // A base branch that is gone was merged somewhere: the default branch is the best guess.
+        let mut tip = format!("origin/{base_ref}");
+        if git(&self.path, &["rev-parse", "--verify", "--quiet", &tip]).is_err() {
+            tip = "origin/HEAD".into();
+        }
         // Only candidates are read in full, so a long history stays cheap.
         let log = git(
             &self.path,
@@ -256,7 +276,7 @@ impl SharedClone {
                 "--extended-regexp",
                 "--grep=^(Revert|This reverts commit|Reverts) ",
                 "--format=%H%x1f%ct%x1f%B%x1e",
-                &format!("{commit}..origin/{base_ref}"),
+                &format!("{commit}..{tip}"),
             ],
         )?;
         for entry in log.split('\u{1e}') {
@@ -304,7 +324,7 @@ impl SharedClone {
                 "unusable branch name {branch:?}"
             )));
         }
-        let _guard = lock();
+        let _guard = lock(self.path.parent().unwrap_or(&self.path))?;
         let exists = git(
             &self.path,
             &[
@@ -410,7 +430,7 @@ fn delete_tree(path: &Path) -> std::io::Result<()> {
 impl Worktree {
     /// See [`Trial`]. `root` is the work root the worktree was created under.
     pub fn trial(&self, root: &Path) -> Result<Trial, GitError> {
-        let _guard = lock();
+        let _guard = lock(self.clone.parent().unwrap_or(&self.clone))?;
         let name = self
             .clone
             .file_name()
@@ -737,7 +757,7 @@ impl Worktree {
     /// Removes the working directory and the local branch. What was pushed stays on `origin`.
     /// Leaving either behind would make the next run of the same seed id refuse to start.
     pub fn discard(&self) -> Result<(), GitError> {
-        let _guard = lock();
+        let _guard = lock(self.clone.parent().unwrap_or(&self.clone))?;
         let removed = self.remove_locked();
         let deleted = git(&self.clone, &["branch", "-D", "--", &self.branch]).map(|_| ());
         removed.and(deleted)
@@ -757,7 +777,7 @@ impl Worktree {
 
     /// Removes the working directory. The branch stays in the shared clone.
     pub fn remove(&self) -> Result<(), GitError> {
-        let _guard = lock();
+        let _guard = lock(self.clone.parent().unwrap_or(&self.clone))?;
         self.remove_locked()
     }
 
@@ -1163,6 +1183,7 @@ mod tests {
         assert!(says("Undo\n\nThis reverts commit abc123."));
         assert!(says("Revert it\n\nReverts o/r#7"));
         assert!(says("Revert \"fix: a (#7)\" (#9)"));
+        assert!(says("Revert \"fix: a\" (#9)"));
         assert!(!says("Revert it\n\nReverts o/r#71"));
         assert!(!says("Revert \"fix: b (#8)\""));
         assert!(!says("Revert \"Revert \"fix: a (#7)\"\""));
@@ -1189,6 +1210,20 @@ mod tests {
         assert_eq!(found.commit, undone);
         assert!(found.at > 1_700_000_000);
         assert!(clone.find_revert("main", "--output=x", "o/r#7").is_err());
+        // The base branch was deleted after the merge: the default branch is read instead.
+        let gone = clone.find_revert("feature", &merged, "o/r#7").unwrap();
+        assert_eq!(gone.unwrap().commit, undone);
+    }
+
+    #[test]
+    fn a_second_holder_of_the_lock_waits() {
+        let f = setup("lock");
+        let first = lock(&f.root).unwrap();
+        // What another process sees: its own open file cannot be locked.
+        let other = std::fs::File::open(f.root.join(".lock")).unwrap();
+        assert!(other.try_lock().is_err());
+        drop(first);
+        other.try_lock().unwrap();
     }
 
     #[test]

@@ -51,6 +51,9 @@ pub fn pull_request_parts(url: &str) -> Option<(String, String, u64)> {
 /// Asks the forge what became of a pull request.
 pub trait PrWatcher {
     fn state(&self, pr_url: &str) -> Result<PrState, PrError>;
+    /// The first pull request opened from `branch` since `since_ms`, for a run that pushed its work
+    /// but did not get to open one itself.
+    fn find(&self, repo_url: &str, branch: &str, since_ms: i64) -> Result<Option<String>, PrError>;
 }
 
 pub trait PrOpener {
@@ -153,6 +156,37 @@ impl PrWatcher for GhApiPrOpener {
             Vec::new(),
         )?;
         read_state(&out)
+    }
+
+    fn find(&self, repo_url: &str, branch: &str, since_ms: i64) -> Result<Option<String>, PrError> {
+        let (owner, repo) =
+            github_slug(repo_url).ok_or_else(|| PrError::Unsupported(repo_url.to_string()))?;
+        let out = gh_api(
+            &[
+                "--method",
+                "GET",
+                &format!("repos/{owner}/{repo}/pulls"),
+                "-f",
+                &format!("head={owner}:{branch}"),
+                "-f",
+                "state=all",
+                "-f",
+                "sort=created",
+                "-f",
+                "direction=asc",
+                "--jq",
+                &format!(
+                    "[.[] | select((.created_at|fromdateiso8601) >= {}) | .html_url][0] // empty",
+                    since_ms / 1000
+                ),
+            ],
+            Vec::new(),
+        )?;
+        match out.as_str() {
+            "" => Ok(None),
+            url if pull_request_parts(url).is_some() => Ok(Some(out)),
+            _ => Err(PrError::NoUrl(out)),
+        }
     }
 }
 

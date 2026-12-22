@@ -8,7 +8,7 @@ use heartwood_rings::{Event, Recorder, Report, RingError, RingStore, RunSummary}
 
 use crate::pr::{PrState, PrWatcher, pull_request_parts};
 
-/// Records news about every run that has a pull request. One that cannot be looked up is reported
+/// Records news about every run whose work was committed. One that cannot be looked up is reported
 /// in the returned lines and does not stop the others.
 pub fn sync(
     store: &RingStore,
@@ -19,7 +19,14 @@ pub fn sync(
     // One fetch per repository, however many runs it has.
     let mut clones: HashMap<String, Result<SharedClone, String>> = HashMap::new();
     for run in Report::new(&store.all()?).runs {
-        let Some(url) = run.pr.clone() else { continue };
+        let url = match find_pr(store, prs, &run)? {
+            Ok(Some(url)) => url,
+            Ok(None) => continue,
+            Err(problem) => {
+                problems.push(format!("{}: {problem}", run.run));
+                continue;
+            }
+        };
         let merge = match merge_commit(store, prs, &run, &url)? {
             Ok(Some(commit)) => commit,
             Ok(None) => continue,
@@ -44,6 +51,25 @@ pub fn sync(
         }
     }
     Ok(problems)
+}
+
+/// The run's pull request. If the run could not open it, someone may have, from its branch.
+fn find_pr(
+    store: &RingStore,
+    prs: &dyn PrWatcher,
+    run: &RunSummary,
+) -> Result<Result<Option<String>, String>, RingError> {
+    let (None, Some(branch)) = (&run.pr, &run.branch) else {
+        return Ok(Ok(run.pr.clone()));
+    };
+    Ok(match prs.find(&run.repo, branch, run.planted_ms) {
+        Ok(Some(pr)) => {
+            store.record(&run.run, &Event::Opened { pr: pr.clone() })?;
+            Ok(Some(pr))
+        }
+        Ok(None) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    })
 }
 
 /// The commit the run was merged as, if it was. Asks the forge unless that is already recorded.
@@ -72,7 +98,12 @@ fn merge_commit(
             }
             Ok(None)
         }
-        Ok(PrState::Open) => Ok(None),
+        Ok(PrState::Open) => {
+            if run.closed {
+                store.record(&run.run, &Event::Reopened)?;
+            }
+            Ok(None)
+        }
         Err(error) => Err(error.to_string()),
     })
 }

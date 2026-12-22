@@ -5,6 +5,10 @@ use crate::{Event, Ring};
 
 /// One run, worked out from its rings.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts, not states"
+)]
 pub struct RunSummary {
     pub run: String,
     pub seed: String,
@@ -13,12 +17,16 @@ pub struct RunSummary {
     pub planted_ms: i64,
     /// `None` while the run is going, or for good if it was killed.
     pub outcome: Option<String>,
+    /// The branch its work was committed on, if it got that far.
+    pub branch: Option<String>,
     pub pr: Option<String>,
     pub attempts: u32,
-    /// What the agent reported. See `cost_incomplete`.
+    /// What the agent reported. See `cost_incomplete()`.
     pub cost_usd: f64,
     /// An attempt never said what it cost, so `cost_usd` is a lower bound.
-    pub cost_incomplete: bool,
+    pub cost_unreported: bool,
+    /// An agent was started and its end is not on record: it is working, or was killed.
+    pub agent_running: bool,
     /// Whether the first attempt passed the checks. `None` if no attempt got that far, or the agent
     /// declined.
     pub first_try: Option<bool>,
@@ -84,7 +92,7 @@ impl Report {
     pub fn cost_usd(&self) -> (f64, bool) {
         (
             self.runs.iter().map(|r| r.cost_usd).sum(),
-            self.runs.iter().any(|r| r.cost_incomplete),
+            self.runs.iter().any(RunSummary::cost_incomplete),
         )
     }
 
@@ -116,7 +124,7 @@ impl fmt::Display for Report {
         }
         writeln!(f)?;
         for run in &self.runs {
-            let bound = if run.cost_incomplete { ">=" } else { "" };
+            let bound = if run.cost_incomplete() { ">=" } else { "" };
             writeln!(
                 f,
                 "- {}: {}, {} attempt(s), {bound}${:.2}{}",
@@ -143,6 +151,11 @@ fn duration(ms: i64) -> String {
 }
 
 impl RunSummary {
+    /// Whether `cost_usd` is only a lower bound.
+    pub fn cost_incomplete(&self) -> bool {
+        self.cost_unreported || self.agent_running
+    }
+
     /// Where the run stands now, in a word or two.
     pub fn state(&self) -> &str {
         if self.reverted {
@@ -164,16 +177,15 @@ impl RunSummary {
                 self.base.clone_from(&seed.repo.base_ref);
             }
             Event::Tried { .. } => {}
-            Event::Attempted {
-                attempt,
-                usage,
-                stopped,
-                ..
-            } => {
+            Event::Started { attempt, .. } => {
                 self.attempts = *attempt;
+                self.agent_running = true;
+            }
+            Event::Attempted { usage, stopped, .. } => {
+                self.agent_running = false;
                 match usage.as_ref().and_then(|u| u.cost_usd) {
                     Some(cost) => self.cost_usd += cost,
-                    None => self.cost_incomplete = true,
+                    None => self.cost_unreported = true,
                 }
                 if stopped.is_some() {
                     self.first_try = Some(false);
@@ -185,15 +197,21 @@ impl RunSummary {
                 let passed = !checks.is_empty() && checks.iter().all(|c| c.passed);
                 self.first_try = Some(passed && *attempt == 1);
             }
-            Event::Finished { outcome, pr, .. } => {
+            Event::Committed { branch, .. } => self.branch = Some(branch.clone()),
+            Event::Opened { pr } => self.pr = Some(pr.clone()),
+            Event::Finished { outcome, .. } => {
                 self.outcome = Some(outcome.clone());
-                self.pr.clone_from(pr);
+                // An agent cut off right after declining did not fail its first try.
+                if outcome == "declined" && self.attempts == 1 {
+                    self.first_try = None;
+                }
             }
             Event::Merged { at_ms, commit } => {
                 self.merged_ms = Some(*at_ms);
                 self.merge_commit = Some(commit.clone());
             }
             Event::Closed { .. } => self.closed = true,
+            Event::Reopened => self.closed = false,
             Event::Reverted { .. } => self.reverted = true,
         }
     }
@@ -209,14 +227,20 @@ mod tests {
     fn attempted(attempt: u32, cost: Option<f64>) -> Event {
         Event::Attempted {
             attempt,
-            adapter: "fake".into(),
-            agent: AgentChoice::default(),
             usage: Some(Usage {
                 cost_usd: cost,
                 ..Usage::default()
             }),
             stopped: None,
             notes: String::new(),
+        }
+    }
+
+    fn started(attempt: u32) -> Event {
+        Event::Started {
+            attempt,
+            adapter: "fake".into(),
+            agent: AgentChoice::default(),
         }
     }
 
@@ -300,12 +324,33 @@ mod tests {
             ("second", 5, attempted(2, None)),
             ("second", 6, checked(2, true)),
             // Cut off before the checks, then passed: not a first try either.
-            ("cut", 7, cut_off),
+            ("cut", 7, cut_off.clone()),
             ("cut", 8, attempted(2, None)),
             ("cut", 9, checked(2, true)),
-            ("declined", 10, attempted(1, None)),
+            ("declined", 10, started(1)),
+            ("declined", 11, cut_off),
+            (
+                "declined",
+                12,
+                Event::Finished {
+                    outcome: "declined".into(),
+                    detail: String::new(),
+                },
+            ),
         ]));
         assert_eq!(report.first_try(), (1, 3));
+    }
+
+    #[test]
+    fn a_run_killed_while_the_agent_worked_has_an_unknown_cost() {
+        let mut events = vec![
+            ("a", 1, started(1)),
+            ("a", 2, attempted(1, Some(0.5))),
+            ("a", 3, started(2)),
+        ];
+        assert_eq!(Report::new(&rings(events.clone())).cost_usd(), (0.5, true));
+        events.push(("a", 4, attempted(2, Some(0.5))));
+        assert_eq!(Report::new(&rings(events)).cost_usd(), (1.0, false));
     }
 
     #[test]

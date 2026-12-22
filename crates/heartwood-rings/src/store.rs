@@ -63,8 +63,6 @@ impl RingStore {
     fn prepare(db: Connection) -> Result<Self, RingError> {
         // Several runs may write at once: wait for each other instead of failing.
         db.busy_timeout(Duration::from_secs(10))?;
-        // Returns the mode in use, which is not WAL for an in-memory database. Either is fine.
-        db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         db.execute_batch(SCHEMA)?;
         Ok(Self { db: Mutex::new(db) })
     }
@@ -126,7 +124,6 @@ mod tests {
         Event::Finished {
             outcome: outcome.into(),
             detail: String::new(),
-            pr: None,
         }
     }
 
@@ -152,6 +149,26 @@ mod tests {
             ]
         );
         assert!(rings[0].at_ms > 1_700_000_000_000);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn runs_that_start_together_wait_for_each_other() {
+        let path =
+            std::env::temp_dir().join(format!("heartwood-rings-many-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    let store = RingStore::open(path).unwrap();
+                    for _ in 0..5 {
+                        store.record(&n.to_string(), &finished("x")).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(RingStore::open(&path).unwrap().all().unwrap().len(), 40);
         std::fs::remove_file(&path).unwrap();
     }
 

@@ -32,7 +32,8 @@ pub struct PipelineConfig {
 impl PipelineConfig {
     pub fn new(work_root: PathBuf) -> Self {
         Self {
-            work_root,
+            // Git runs in other directories, where a relative path would mean something else.
+            work_root: std::path::absolute(&work_root).unwrap_or(work_root),
             check_timeout: Duration::from_secs(15 * 60),
             max_attempts: 2,
             trailer: String::new(),
@@ -102,21 +103,20 @@ impl Outcome {
     }
 
     fn finished(&self) -> Event {
-        let (detail, pr) = match self {
-            Self::PrOpened { url } => (String::new(), Some(url.clone())),
-            Self::GateFailed | Self::NoChanges | Self::BudgetExhausted => (String::new(), None),
+        let detail = match self {
+            Self::PrOpened { url } => url.clone(),
+            Self::GateFailed | Self::NoChanges | Self::BudgetExhausted => String::new(),
             Self::NotReady { reason }
             | Self::Declined { reason }
-            | Self::AgentStopped { reason } => (reason.clone(), None),
+            | Self::AgentStopped { reason } => reason.clone(),
             Self::PrFailed { branch, message } | Self::PushFailed { branch, message } => {
-                (format!("{branch}: {message}"), None)
+                format!("{branch}: {message}")
             }
-            Self::Errored { message } => (message.clone(), None),
+            Self::Errored { message } => message.clone(),
         };
         Event::Finished {
             outcome: self.name().into(),
             detail,
-            pr,
         }
     }
 }
@@ -307,15 +307,15 @@ fn drive(
         run.attempts += 1;
         let attempt = run.attempts;
         log.push(format!("attempt {attempt}: running {}", agent.id()));
-        let result = agent.run(&RunRequest {
+        let request = RunRequest {
             prompt: build_prompt(seed, feedback.as_deref()),
             workdir: tree.path.clone(),
             model: run.agent.model.clone(),
             effort: run.agent.effort,
             max_turns: seed.budget.max_turns,
             max_cost_usd: remaining,
-        });
-        log.record(&attempted(attempt, agent.id(), &run.agent, &result));
+        };
+        let result = run_agent(agent, &request, attempt, log);
         // First, because an agent may be cut off, time out or crash right after declining, and a
         // retry may decline on top of an earlier attempt's half-done change.
         let refusal = declined(&tree.path);
@@ -410,12 +410,15 @@ fn baseline(
     log: &mut Journal,
 ) -> Result<Option<String>, PipelineError> {
     let mut results = Vec::new();
-    let problem = find_problem(seed, config, worktree, &mut results, log)?;
+    let answer = find_problem(seed, config, worktree, &mut results, log);
     log.record(&Event::Tried {
         checks: check_records(seed, &results),
-        problem: problem.clone(),
+        problem: match &answer {
+            Ok(problem) => problem.clone(),
+            Err(error) => Some(error.to_string()),
+        },
     });
-    Ok(problem)
+    answer
 }
 
 /// In a throwaway clone at the same commit: output of a build of the old code, or a tag a check
@@ -564,11 +567,15 @@ fn publish(
         &config.author,
         &run.files,
     )?;
-    if committed.is_none() {
+    let Some(commit) = committed else {
         log.push("nothing to commit".into());
         run.outcome = Outcome::NoChanges;
         return Ok(());
-    }
+    };
+    log.record(&Event::Committed {
+        branch: tree.branch.clone(),
+        commit,
+    });
     if let Err(error) = tree.push() {
         // The commit exists only in the local branch now: keep it (see `run_seed`) and say so.
         log.push(format!("push failed: {error}"));
@@ -591,6 +598,7 @@ fn publish(
     match prs.open(&seed.repo.url, &pr) {
         Ok(url) => {
             log.push(format!("opened {url}"));
+            log.record(&Event::Opened { pr: url.clone() });
             run.outcome = Outcome::PrOpened { url };
         }
         Err(error) => {
@@ -604,12 +612,28 @@ fn publish(
     Ok(())
 }
 
-fn attempted(
+/// Runs the agent once, with its start and end on record: the start first, so that a run killed in
+/// between is known to have cost something.
+fn run_agent(
+    agent: &dyn AgentAdapter,
+    request: &RunRequest,
     attempt: u32,
-    adapter: &str,
-    agent: &AgentChoice,
-    result: &Result<RunOutcome, AdapterError>,
-) -> Event {
+    log: &mut Journal,
+) -> Result<RunOutcome, AdapterError> {
+    log.record(&Event::Started {
+        attempt,
+        adapter: agent.id().into(),
+        agent: AgentChoice {
+            model: request.model.clone(),
+            effort: request.effort,
+        },
+    });
+    let result = agent.run(request);
+    log.record(&attempted(attempt, &result));
+    result
+}
+
+fn attempted(attempt: u32, result: &Result<RunOutcome, AdapterError>) -> Event {
     let (usage, stopped, notes) = match result {
         Ok(outcome) => (
             Some(outcome.usage.clone()),
@@ -619,12 +643,24 @@ fn attempted(
             },
             printable(&outcome.final_message),
         ),
-        Err(error) => (None, Some(error.to_string()), String::new()),
+        Err(error) => {
+            let never_ran = matches!(
+                error,
+                AdapterError::NotInstalled { .. } | AdapterError::Spawn { .. }
+            );
+            let nothing = Usage {
+                cost_usd: Some(0.0),
+                ..Usage::default()
+            };
+            (
+                never_ran.then_some(nothing),
+                Some(error.to_string()),
+                String::new(),
+            )
+        }
     };
     Event::Attempted {
         attempt,
-        adapter: adapter.into(),
-        agent: agent.clone(),
         usage,
         stopped,
         notes,
@@ -1473,6 +1509,33 @@ mod tests {
         assert_eq!(run.outcome, Outcome::NoChanges, "{:?}", run.log);
     }
 
+    #[test]
+    fn a_pull_request_opened_by_hand_is_counted_too() {
+        let w = world("by-hand");
+        let store = rings();
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        *prs.fail_with.lock().unwrap() = Some("no network".into());
+        let seed = seed_for(&w, "bh1", &["test", "-f", "done.txt"]);
+        run_seed(&seed, &agent, &prs, &store, &config(&w)).unwrap();
+        // A run that never committed anything has no pull request to look for.
+        let nothing = EditingAgent::new(0.1, |_, _| {});
+        let seed = seed_for(&w, "bh2", &["test", "-f", "x"]);
+        run_seed(&seed, &nothing, &prs, &store, &config(&w)).unwrap();
+        let forge = Forge(Mutex::new(PrState::Open));
+        sync(&store, &forge, &config(&w).work_root).unwrap();
+        let runs = Report::new(&store.all().unwrap()).runs;
+        assert_eq!(runs[0].pr.as_deref(), Some("https://github.com/o/r/pull/8"));
+        assert_eq!(runs[1].pr, None);
+    }
+
+    #[test]
+    fn a_relative_work_root_is_made_absolute() {
+        assert!(PipelineConfig::new("work".into()).work_root.is_absolute());
+    }
+
     fn kinds(store: &RingStore) -> Vec<String> {
         let rings = store.all().unwrap();
         assert!(rings.windows(2).all(|w| w[0].run == w[1].run));
@@ -1495,16 +1558,20 @@ mod tests {
         let expected = [
             "planted",
             "tried",
+            "started",
             "attempted",
             "checked",
+            "started",
             "attempted",
             "checked",
+            "committed",
+            "opened",
             "finished",
         ];
         assert_eq!(kinds(&store), expected);
         let rings = store.all().unwrap();
-        let Event::Checked { checks, .. } = &rings[3].event else {
-            panic!("{:?}", rings[3]);
+        let Event::Checked { checks, .. } = &rings[4].event else {
+            panic!("{:?}", rings[4]);
         };
         assert!(!checks[0].passed && checks[0].output.contains("looking"));
         assert_eq!(checks[0].before, Before::Fails);
@@ -1534,7 +1601,10 @@ mod tests {
         let store = rings();
         let crash = seed_for(&w, "re3", &["test", "-f", "x"]);
         run_seed(&crash, &Crashing, &prs, &store, &config(&w)).unwrap();
-        assert_eq!(kinds(&store), ["planted", "tried", "attempted", "finished"]);
+        assert_eq!(
+            kinds(&store),
+            ["planted", "tried", "started", "attempted", "finished"]
+        );
         // It may have cost something, so the total is not claimed to be complete.
         assert_eq!(Report::new(&store.all().unwrap()).cost_usd(), (0.0, true));
     }
@@ -1558,9 +1628,13 @@ mod tests {
         assert!(agent.prompts().is_empty());
     }
 
-    /// Answers with a fixed state.
+    /// Answers with a fixed state, and finds one pull request by its branch.
     struct Forge(Mutex<PrState>);
     impl PrWatcher for Forge {
+        fn find(&self, _: &str, branch: &str, since: i64) -> Result<Option<String>, PrError> {
+            assert!(branch.starts_with("heartwood/") && since > 0);
+            Ok(Some("https://github.com/o/r/pull/8".into()))
+        }
         fn state(&self, _: &str) -> Result<PrState, PrError> {
             Ok(self.0.lock().unwrap().clone())
         }
@@ -1593,8 +1667,9 @@ mod tests {
         assert_eq!(state(), "pull request opened");
         *forge.0.lock().unwrap() = PrState::Closed { at_ms: 1 };
         assert_eq!(state(), "closed without merging");
+        *forge.0.lock().unwrap() = PrState::Open;
+        assert_eq!(state(), "pull request opened");
 
-        // Opened again and merged.
         let dir = w.root.join("merge");
         git(
             &w.root,
@@ -1610,7 +1685,7 @@ mod tests {
         git(&dir, &["revert", "--no-edit", "HEAD"]);
         git(&dir, &["push", "-q", "origin", "HEAD:main"]);
         assert_eq!(state(), "reverted");
-        assert_eq!(kinds(&store).len(), before + 3);
+        assert_eq!(kinds(&store).len(), before + 4);
     }
 
     #[test]
@@ -2005,10 +2080,9 @@ mod tests {
         let repos = w.root.join("home/repos");
         let clone = std::fs::read_dir(&repos)
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
         assert!(git(&clone, &["branch", "--list", "heartwood/pf1"]).contains("heartwood/pf1"));
         assert_eq!(
             git(

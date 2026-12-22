@@ -36,11 +36,15 @@ pub enum Event {
         checks: Vec<CheckRecord>,
         problem: Option<String>,
     },
-    /// One agent run ended. `usage` is missing when the agent never reported back.
-    Attempted {
+    /// An agent run is about to begin. From here on it may cost something.
+    Started {
         attempt: u32,
         adapter: String,
         agent: AgentChoice,
+    },
+    /// That agent run ended. `usage` is missing when the agent never reported back.
+    Attempted {
+        attempt: u32,
         usage: Option<Usage>,
         /// Why it stopped early or failed, if it did.
         stopped: Option<String>,
@@ -53,16 +57,18 @@ pub enum Event {
         checks: Vec<CheckRecord>,
         files: Vec<String>,
     },
+    /// The work passed and is committed on this branch. It is about to be pushed.
+    Committed { branch: String, commit: String },
+    /// The pull request exists, opened by the run or by hand from its branch.
+    Opened { pr: String },
     /// The run ended.
-    Finished {
-        outcome: String,
-        detail: String,
-        pr: Option<String>,
-    },
+    Finished { outcome: String, detail: String },
     /// Seen on the forge later. `at_ms` is when it happened there, not when it was noticed.
     Merged { at_ms: i64, commit: String },
     /// The pull request was closed without merging.
     Closed { at_ms: i64 },
+    /// It was closed, and is open again.
+    Reopened,
     /// The merged change was undone.
     Reverted { at_ms: i64, commit: String },
 }

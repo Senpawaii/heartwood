@@ -51,7 +51,8 @@ fn open_rings(work_root: &Path) -> Result<RingStore, RingError> {
 
 /// Prints speed, quality and cost over all runs.
 fn report(work_root: &str, ask_forge: bool) -> ExitCode {
-    let work_root = Path::new(work_root);
+    // As the pipeline does: git runs in other directories.
+    let work_root = &std::path::absolute(work_root).unwrap_or_else(|_| PathBuf::from(work_root));
     let result = open_rings(work_root).and_then(|store| {
         let problems = if ask_forge {
             sync(&store, &GhApiPrOpener, work_root)?
