@@ -203,7 +203,7 @@ fn drive(
                 quoted(&reason)
             ));
             feedback = Some(format!(
-                "Your previous attempt stopped before finishing ({reason}). Continue from the current files."
+                "Your previous attempt stopped before finishing ({reason}). Continue from the current files: changes already there are your own work, so if they are complete, finish normally instead of declining."
             ));
             stopped_early = Some(reason);
             continue;
@@ -375,9 +375,9 @@ pub fn build_prompt(seed: &Seed, feedback: Option<&str>) -> String {
          run each command above once, exactly as written, and fix what it reports. Do not re-run a \
          command that passed unless you changed something since. If one is denied, move on: all of \
          them are run again after you finish, and that run decides.\n\
-         \nIf the goal is already true, contradicts the code, or is too risky, do not do \
-         it: that is a useful result. Start a line of your final message with `DECLINED:` and the \
-         reason. Every file change is then discarded, including those from an earlier attempt.\n\
+         \nIf the goal was already true before any change, contradicts the code, or is too \
+         risky, do not do it: that is a useful result. Begin your final message with `DECLINED:` and \
+         the reason. Every file change is then discarded. Do not use that word if you did the work.\n\
          \nEnd with a short plain-text summary: what you changed, what is still weak or you could not \
          check, and any other work you noticed but left alone.\n",
     );
@@ -406,12 +406,16 @@ fn shell_words(argv: &[String]) -> String {
     argv.iter().map(word).collect::<Vec<_>>().join(" ")
 }
 
-/// Whether the agent used the marker [`build_prompt`] gives it for refusing a goal.
+/// Whether the agent used the marker [`build_prompt`] gives it for refusing a goal. Only the
+/// start of the message counts, so a summary that mentions the word does not discard the work;
+/// case and Markdown emphasis are ignored.
 fn declined(notes: &str) -> bool {
-    notes.lines().any(|line| {
-        line.trim_start_matches(|c: char| c.is_whitespace() || "*`#>-".contains(c))
-            .starts_with("DECLINED:")
-    })
+    let start: String = notes
+        .chars()
+        .filter(|c| !c.is_whitespace() && !"*_`#".contains(*c))
+        .take("DECLINED:".len())
+        .collect();
+    start.eq_ignore_ascii_case("DECLINED:")
 }
 
 /// Agent text made safe to show: bounded, and without control characters that could drive a
@@ -781,7 +785,7 @@ mod tests {
             std::fs::write(dir.join(name), "x").unwrap();
         });
         agent.fail_attempt = Some(1);
-        agent.says = "Looked into it.\n**DECLINED:** too risky".into();
+        agent.says = "**DECLINED**: too risky".into();
         let prs = FakePrOpener::default();
         let seed = seed_for(&w, "de1", &["test", "-f", "done.txt"]);
         let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
@@ -793,6 +797,26 @@ mod tests {
         assert_eq!(run.attempts, 2);
         assert!(!pushed(&w, "heartwood/de1"));
         assert!(agent.prompts()[0].contains("`DECLINED:`"));
+    }
+
+    #[test]
+    fn only_a_message_that_begins_with_the_marker_declines() {
+        for yes in [
+            "DECLINED: x",
+            "\n**DECLINED:** x",
+            "**Declined**: x",
+            "`DECLINED:` x",
+        ] {
+            assert!(declined(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "Done.\n- DECLINED: renaming the helper, out of scope",
+            "Declined to rename the helper; the goal is done",
+            "> DECLINED: quoted",
+        ] {
+            assert!(!declined(no), "{no}");
+        }
     }
 
     #[test]
@@ -812,6 +836,7 @@ mod tests {
             "{:?}",
             run.log
         );
+        assert!(agent.prompts()[1].contains("finish normally instead of declining"));
     }
 
     #[test]
