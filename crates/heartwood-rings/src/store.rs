@@ -183,6 +183,7 @@ mod tests {
             r#"{"kind":"attempted","attempt":1,"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_tokens":1,"cache_read_tokens":1,"cost_usd":0.1,"duration_ms":1},"stopped":null,"notes":""}"#,
             r#"{"kind":"checked","attempt":1,"checks":[],"files":["a"]}"#,
             r#"{"kind":"committed","branch":"heartwood/a","commit":"c"}"#,
+            r#"{"kind":"verified","adapter":"claude-code","agent":{"model":"opus","effort":"medium"},"verdict":"fail","reason":"","findings":[{"file":"a","line":1,"summary":"s","scenario":"x"}],"usage":null}"#,
             r#"{"kind":"opened","pr":"https://github.com/o/r/pull/1"}"#,
             r#"{"kind":"finished","outcome":"pull request opened","detail":""}"#,
             r#"{"kind":"merged","at_ms":1,"commit":"c"}"#,

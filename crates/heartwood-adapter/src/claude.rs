@@ -9,8 +9,11 @@ use crate::{AdapterError, AgentAdapter, Detected, RunOutcome, RunRequest, RunSta
 /// Claude Code in headless mode, using the logged-in subscription.
 pub struct ClaudeCodeAdapter {
     program: String,
+    default_model: String,
     permission_mode: String,
     allowed_tools: Vec<String>,
+    /// The only built-in tools the agent has at all. `None` leaves the usual set.
+    only_tools: Option<&'static str>,
     timeout: Duration,
     detect_timeout: Duration,
 }
@@ -28,11 +31,13 @@ impl Default for ClaudeCodeAdapter {
     fn default() -> Self {
         Self {
             program: "claude".into(),
+            default_model: "opus".into(),
             permission_mode: "acceptEdits".into(),
             // No file tools here on purpose. `acceptEdits` already lets the agent read and edit
             // inside the worktree; a bare `Read` or `Write` rule lets it do so anywhere on the
             // machine, including through a link in the repository (seen on the real CLI).
             allowed_tools: Vec::new(),
+            only_tools: None,
             timeout: Duration::from_secs(30 * 60),
             detect_timeout: Duration::from_secs(30),
         }
@@ -74,9 +79,27 @@ struct UsageMessage {
 }
 
 impl ClaudeCodeAdapter {
+    /// An agent that can look but not touch: it has no tool that runs a command or changes a
+    /// file, and reading stops at the edge of its working directory.
+    #[must_use]
+    pub fn read_only() -> Self {
+        Self {
+            permission_mode: "manual".into(),
+            only_tools: Some("Read,Grep,Glob"),
+            ..Self::default()
+        }
+    }
+
     #[must_use]
     pub fn with_program(mut self, program: impl Into<String>) -> Self {
         self.program = program.into();
+        self
+    }
+
+    /// The model for requests that do not name one.
+    #[must_use]
+    pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
+        self.default_model = model.into();
         self
     }
 
@@ -133,8 +156,20 @@ impl ClaudeCodeAdapter {
             .to_vec();
         // Without these two, a hook or MCP server committed in the repository being worked on runs
         // as the owner, with no trust prompt (seen on the real CLI).
-        args.extend(["--setting-sources", "user", "--strict-mcp-config"].map(String::from));
+        args.push("--strict-mcp-config".into());
+        if self.only_tools.is_some() {
+            // `--restricted` leaves out the owner's settings too. A `Read` rule in them opens the
+            // whole machine to the agent, and the flag holds against one (both seen on the real
+            // CLI). `--safe-mode` leaves out every CLAUDE.md: in what is being judged, it would be
+            // the author giving instructions to the judge.
+            args.extend(["--restricted", "--safe-mode"].map(String::from));
+        } else {
+            args.extend(["--setting-sources", "user"].map(String::from));
+        }
         args.extend(["--permission-mode".into(), self.permission_mode.clone()]);
+        if let Some(tools) = self.only_tools {
+            args.extend(["--tools".into(), tools.into()]);
+        }
         if !self.allowed_tools.is_empty() {
             args.extend(["--allowedTools".into(), self.allowed_tools.join(",")]);
         }
@@ -244,7 +279,10 @@ impl AgentAdapter for ClaudeCodeAdapter {
     /// The owner's choice: Opus at medium. The alias follows the latest model of the family.
     /// Effort levels do not carry over between models, so another family gets no default effort.
     fn resolve(&self, asked: &AgentChoice) -> AgentChoice {
-        let model = asked.model.clone().unwrap_or_else(|| "opus".into());
+        let model = asked
+            .model
+            .clone()
+            .unwrap_or_else(|| self.default_model.clone());
         let effort = asked
             .effort
             .or_else(|| model.contains("opus").then_some(Effort::Medium));
@@ -344,6 +382,16 @@ mod tests {
             max_turns: None,
             max_cost_usd: None,
         }
+    }
+
+    #[test]
+    fn a_read_only_agent_has_only_tools_that_read() {
+        let args = ClaudeCodeAdapter::read_only().args(&request()).join(" ");
+        assert!(args.contains("--tools Read,Grep,Glob"), "{args}");
+        assert!(args.contains("--restricted --safe-mode") && !args.contains("--setting-sources"));
+        assert!(!args.contains("acceptEdits") && !args.contains("--allowedTools"));
+        let usual = ClaudeCodeAdapter::default().args(&request()).join(" ");
+        assert!(!usual.contains("--tools"));
     }
 
     #[test]

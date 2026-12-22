@@ -102,6 +102,7 @@ dependencies = [
  "heartwood-git",
  "heartwood-proc",
  "heartwood-rings",
+ "heartwood-verifier",
  "serde",
  "serde_json",
  "thiserror",
@@ -139,6 +140,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "heartwood-verifier"
+version = "0.0.0"
+dependencies = [
+ "heartwood-adapter",
+ "heartwood-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

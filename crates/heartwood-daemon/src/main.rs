@@ -1,9 +1,13 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use std::time::Duration;
 
-use heartwood_adapter::ClaudeCodeAdapter;
+use heartwood_adapter::{AgentAdapter, ClaudeCodeAdapter};
+use heartwood_core::AgentChoice;
+use heartwood_daemon::eval::run_eval;
 use heartwood_daemon::load_seed;
 use heartwood_daemon::pipeline::{Outcome, PipelineConfig, run_seed};
 use heartwood_daemon::pr::GhApiPrOpener;
@@ -33,13 +37,79 @@ fn main() -> ExitCode {
         },
         [command, path, workdir] if command == "gate" => gate(path, workdir),
         [command, path, work_root] if command == "run" => run(path, work_root),
+        [command, set, work_root, agent @ ..] if command == "eval" && agent.len() <= 2 => {
+            eval(set, work_root, agent)
+        }
         [command, work_root] if command == "report" => report(work_root, false),
         [command, work_root] if command == "sync" => report(work_root, true),
         _ => {
             eprintln!(
-                "usage: heartwood check-seed <seed.json>\n       heartwood gate <seed.json> <workdir>\n       heartwood run <seed.json> <work-root>   (reads $HEARTWOOD_TRAILER)\n       heartwood sync <work-root>              (asks GitHub what became of the pull requests, then reports)\n       heartwood report <work-root>"
+                "usage: heartwood check-seed <seed.json>\n       heartwood gate <seed.json> <workdir>\n       heartwood run <seed.json> <work-root>   (reads $HEARTWOOD_TRAILER)\n       heartwood sync <work-root>              (asks GitHub what became of the pull requests, then reports)\n       heartwood report <work-root>\n       heartwood eval <set.json> <work-root> [model] [effort]   (tests the verifier on known bugs; costs usage)"
             );
             ExitCode::from(2)
+        }
+    }
+}
+
+/// Runs the verifier on changes whose bugs are known. `agent` is the model and effort to try, if
+/// not the usual ones. The full answers go to a file, to see what was missed and why.
+fn eval(set: &str, work_root: &str, agent: &[String]) -> ExitCode {
+    let path = Path::new(set);
+    let effort = match agent
+        .get(1)
+        .map(|e| serde_json::from_value(e.as_str().into()))
+    {
+        None => None,
+        Some(Ok(effort)) => Some(effort),
+        Some(Err(error)) => {
+            eprintln!("{error}");
+            return ExitCode::from(2);
+        }
+    };
+    let choice = AgentChoice {
+        model: agent.first().cloned(),
+        effort,
+    };
+    let result = std::fs::read_to_string(path)
+        .map_err(|e| format!("could not read {set}: {e}"))
+        .and_then(|text| serde_json::from_str(&text).map_err(|e| format!("{set}: {e}")))
+        .and_then(|cases| {
+            // Absolute first: a bare file name has an empty parent.
+            let set_path = std::path::absolute(path).map_err(|e| e.to_string())?;
+            let folder = set_path.parent().unwrap_or(Path::new("/"));
+            let work_root = std::path::absolute(work_root).map_err(|e| e.to_string())?;
+            let verifier = ClaudeCodeAdapter::read_only();
+            let used = verifier.resolve(&choice);
+            println!(
+                "verifier: model {}, effort {}",
+                used.model.as_deref().unwrap_or("default"),
+                used.effort
+                    .map_or("default", heartwood_core::Effort::as_str)
+            );
+            // Compared on 32 real answers: Sonnet agreed with Opus on all but one, Haiku changed its
+            // mind from one try to the next.
+            let judge = ClaudeCodeAdapter::read_only().with_default_model("sonnet");
+            let results = run_eval(&cases, folder, &work_root, &verifier, &choice, &judge)
+                .map_err(|e| e.to_string())?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let file = work_root.join(format!("eval-{}.json", now.as_millis()));
+            let saved = serde_json::to_string_pretty(&results)
+                .map_err(|e| e.to_string())
+                .and_then(|text| std::fs::write(&file, text).map_err(|e| e.to_string()));
+            // Shown whether or not that worked, and not with `print!`, which panics when nobody
+            // reads it any more: the answers are paid for.
+            let _ = write!(std::io::stdout(), "{results}");
+            saved.map_err(|e| format!("could not save the full answers: {e}"))?;
+            let _ = writeln!(std::io::stdout(), "full answers  {}", file.display());
+            Ok(())
+        });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -132,6 +202,12 @@ fn run(path: &str, work_root: &str) -> ExitCode {
     }
     let agent = ClaudeCodeAdapter::default().allowing_commands(commands);
     let mut config = PipelineConfig::new(PathBuf::from(work_root));
+    config.verifier = Some(Arc::new(ClaudeCodeAdapter::read_only()));
+    // Not `println!`: it panics when nobody reads the output any more, and would end a run that is
+    // already paid for.
+    config.on_line = |line| {
+        let _ = writeln!(std::io::stdout(), "{line}");
+    };
     config.trailer = std::env::var("HEARTWOOD_TRAILER").unwrap_or_default();
     let rings = match std::fs::create_dir_all(work_root)
         .map_err(|e| e.to_string())
@@ -145,18 +221,7 @@ fn run(path: &str, work_root: &str) -> ExitCode {
     };
     match run_seed(&seed, &agent, &GhApiPrOpener, &rings, &config) {
         Ok(run) => {
-            for line in &run.log {
-                println!("{line}");
-            }
-            println!(
-                "attempts {}, cost {}",
-                run.attempts,
-                match run.usage.cost_usd {
-                    Some(cost) => format!("${cost:.2}"),
-                    None if run.attempts == 0 => "$0.00".to_string(),
-                    None => "unknown".to_string(),
-                }
-            );
+            println!("attempts {}, cost {}", run.attempts, run.cost());
             match run.outcome {
                 Outcome::PrOpened { url } => {
                     println!("pull request: {url}");

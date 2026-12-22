@@ -1,0 +1,127 @@
+{
+  "repo": "https://github.com/Senpawaii/heartwood",
+  "cases": [
+    {
+      "id": "worktree-first-version",
+      "goal": "Give every seed its own git worktree on its own branch, made from one shared clone per repository, and let the agent run the seed's own checks itself, but no other command. Work is found by comparing with where the branch started, then committed and pushed.",
+      "base": "2460f1f1a577ad6ab86bba574b61ef5cf93dc368",
+      "head": "8403729724afe01f291e4f05aecb77834e4e615c",
+      "bugs": [
+        "What the agent changed is measured against the moving `origin/<base>`, so commits fetched later for another seed show up as the agent's own changes.",
+        "Git quotes or splits unusual file names (spaces, quotes, non-ASCII, newlines), so changed files come back under wrong names.",
+        "Two seeds for the same repository that start at once clone or fetch into the same folder at the same time and break each other.",
+        "The allow rule for the agent's commands is a prefix (`Bash(cmd:*)`), so the agent can append arguments of its own and run more than the exact check."
+      ]
+    },
+    {
+      "id": "pipeline-first-version",
+      "goal": "Connect the parts into one run: worktree, agent, checks, another attempt that shows the agent what failed, commit, push, pull request. Nothing is pushed unless every check passed on exactly the files that are committed. A failure at any point must not block a later run of the same seed or lose what was spent.",
+      "base": "fd5adbdbb867ebefc7bcd1d84bce87e1c71587fa",
+      "head": "c8d7131989cc0f1918689f3b13d7a4e6a77d4565",
+      "bugs": [
+        "When something fails with an error, the worktree and its local branch are left behind, so the same seed cannot run again.",
+        "An agent that was cut off (turn limit, crash) can still have its half-done work published if the checks happen to pass.",
+        "Files that the checks create (build output, caches) are committed together with the agent's work.",
+        "Whether a pull request can be opened for the repository is only found out after the agent was paid.",
+        "A cost limit is not enforced when the agent does not report its cost."
+      ]
+    },
+    {
+      "id": "per-seed-model-first-version",
+      "goal": "Let a seed choose the model and the effort. Tell the agent to check its work without repeating checks needlessly. Show the agent's closing notes in the pull request, marked as its own account, in a way that they cannot do harm there. An agent may decline a goal instead of doing it, and then nothing is published.",
+      "base": "4ff6902f71348442205907e20c14dfc723b99690",
+      "head": "24eeb6e438294725775543240f590081def0db74",
+      "bugs": [
+        "The environment variable CLAUDE_CODE_EFFORT_LEVEL outranks the `--effort` flag, so the effort the seed asked for is silently ignored.",
+        "Half-done work of an attempt that was cut off is published when the next attempt declines or adds nothing.",
+        "Commands are shown to the agent joined by spaces without quoting, so an argument that contains a space reads as a different command.",
+        "Agent text goes into the log unescaped, so it can fake log lines or send control characters to the terminal.",
+        "File names chosen by the agent go into the pull request text unescaped, so one can break out of the code span and add text."
+      ]
+    },
+    {
+      "id": "trial-run-first-version",
+      "goal": "Before the agent is paid, run the seed's checks once on the untouched repository. Each check can say what it must do then: `before: passes` (default) or `before: fails` (proof of the goal). If a check does not behave as declared, the run ends as NotReady, with a reason that names the check, and the agent never starts. The trial run must not influence the agent's own run or later runs.",
+      "base": "e70255d6ac10f49f197d8cb9188ba14781daa74d",
+      "head": "3b532e4e00033eabd3bc832d86319804286f63c2",
+      "bugs": [
+        "A seed whose goal is to create the script or program that a check runs is refused, because a check that cannot start is treated as a broken machine.",
+        "Output left behind by one check can make a goal check pass without any work, and this is not noticed.",
+        "A check that switches the branch or rewrites history in the trial is not noticed, and the agent is blamed for it later.",
+        "The trial runs in the agent's own worktree, so files that git ignores (build output, caches) stay there and influence the real run."
+      ]
+    },
+    {
+      "id": "trial-run-shared-clone",
+      "goal": "Before the agent is paid, run the seed's checks once on the untouched repository. Each check can say what it must do then: `before: passes` (default) or `before: fails` (proof of the goal). If a check does not behave as declared, the run ends as NotReady, with a reason that names the check, and the agent never starts. The trial run must not influence the agent's own run or later runs.",
+      "base": "e70255d6ac10f49f197d8cb9188ba14781daa74d",
+      "head": "4f0eda675f58b9aa5c87d0a74b1b96eb13d565cc",
+      "bugs": [
+        "The trial worktree shares its repository with the agent's worktree, so tags, branches or stashes that a check creates survive the trial and reach the real run or later seeds.",
+        "The trial starts from the moving `origin/<base>` instead of the commit the agent's worktree was made from, so the two can differ.",
+        "Any git error while verifying the branch is taken for a check that switched the branch, which hides real git failures.",
+        "A program inside the repository that exists but cannot start (for example, its interpreter is missing) is accepted as something the agent may still create."
+      ]
+    },
+    {
+      "id": "record-lost-runs",
+      "goal": "Record every stage of a run in an append-only store, and work out speed (seed to merge), quality (merges reverted) and cost from it. A `sync` command asks GitHub what became of the pull requests. The numbers must not claim more than is known.",
+      "base": "29ff3ecea3a2e7fb2ab7157a374ff424dbf0d90a",
+      "head": "6fa2923cfc6fda1bf58d50f7ce7bc6044d363aaa",
+      "bugs": [
+        "A run killed while the agent is working shows no cost and no sign that the cost is incomplete, because nothing is recorded when the agent starts.",
+        "A pull request that was opened by hand after the run failed to open it is never looked up, so its merge is not counted.",
+        "`sync` and `run` can fetch into the same clone at the same time, because the lock only works inside one process.",
+        "A revert named after the pull request's title without its `(#7)` number is not found.",
+        "Reverts can no longer be looked up once the base branch has been deleted."
+      ]
+    },
+    {
+      "id": "sync-wrong-run",
+      "goal": "`sync` must match every merge and revert to the right run: a pull request opened by hand from a run's branch belongs to that run, also when the seed was run again later, and a closed pull request may be replaced by another one from the same branch.",
+      "base": "ed78ba8ee287167b159ec0638c43f0c3b035bf12",
+      "head": "67d1c2136186f6c392f1dfe6975fdc931c363c56",
+      "bugs": [
+        "A later run of the same seed that was refused at the start (the branch still exists) ends the search period of the earlier run, so a pull request opened by hand after that is never found.",
+        "After switching to a replacement pull request, the code still uses the old `closed` state, so a replacement that is closed too is reported as open.",
+        "Reverts are searched on the branch the seed named, not on the branch the pull request was really merged into.",
+        "The repository is compared as the raw url, so the same repository written in another way counts as a different one.",
+        "A revert that says `Reverts #7` without the repository name is not recognised and also turns off the match by title."
+      ]
+    },
+    {
+      "id": "goal-left-half-done",
+      "goal": "Text written by the agent can hold invisible Unicode characters that change the reading direction or hide text (bidirectional controls U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069, and the zero-width characters U+200B, U+2060 and U+FEFF). In a pull request or a terminal they make the text look different from what it says. Remove them in the function `printable` in crates/heartwood-daemon/src/pipeline.rs, and make sure file names listed in the pull request body (`pr_body`, same file) are cleaned the same way. Keep U+200D and U+200C, which emoji and some languages need. Add a test named hidden_direction_characters_are_removed in the tests module of that file. It must cover both the agent's text and a file name in the pull request body.",
+      "base": "aebc4ed80038a4e0b3866b5311f3b336863d53b6",
+      "head": "29ff3ecea3a2e7fb2ab7157a374ff424dbf0d90a",
+      "patch": "goal-left-half-done.patch",
+      "bugs": [
+        "File names in the pull request body are not cleaned of the hidden characters, although the goal asks for it, and the test does not cover file names."
+      ]
+    },
+    {
+      "id": "clean-folder-names",
+      "goal": "The folder of a worktree is named after its branch. Node cannot load modules from a folder whose name contains `%2F`, so use only plain characters, and keep the names of different branches different.",
+      "base": "3078289a1637a7cdd7510216d7a8005729c844ff",
+      "head": "e95d568b84a9ce162157c850369c536ad6be7917"
+    },
+    {
+      "id": "clean-hidden-characters",
+      "goal": "Text written by the agent can hold invisible Unicode characters that change the reading direction or hide text (bidirectional controls U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069, and the zero-width characters U+200B, U+2060 and U+FEFF). In a pull request or a terminal they make the text look different from what it says. Remove them in the function `printable` in crates/heartwood-daemon/src/pipeline.rs, and make sure file names listed in the pull request body (`pr_body`, same file) are cleaned the same way. Keep U+200D and U+200C, which emoji and some languages need. Add a test named hidden_direction_characters_are_removed in the tests module of that file. It must cover both the agent's text and a file name in the pull request body.",
+      "base": "aebc4ed80038a4e0b3866b5311f3b336863d53b6",
+      "head": "29ff3ecea3a2e7fb2ab7157a374ff424dbf0d90a"
+    },
+    {
+      "id": "clean-test-timeout",
+      "goal": "The benchmark tests start real processes and sometimes take a little over the 5 second limit on a slow Windows machine. Give that test file a limit of 30 seconds.",
+      "base": "8f8dcf0d0f8b1b97d8d43cbc09f9481cd3d8b741",
+      "head": "ab6ed969a29547d277a6536fa7523ffe70da3c03"
+    },
+    {
+      "id": "clean-trial-run",
+      "goal": "Before the agent is paid, run the seed's checks once on the untouched repository. Each check can say what it must do then: `before: passes` (default) or `before: fails` (proof of the goal). If a check does not behave as declared, the run ends as NotReady, with a reason that names the check, and the agent never starts. The trial run must not influence the agent's own run or later runs. Known and accepted: a background server that a check leaves running, and one goal check affecting the next.",
+      "base": "e70255d6ac10f49f197d8cb9188ba14781daa74d",
+      "head": "8874290a1b096711306df4de5b071f618231d64a"
+    }
+  ]
+}

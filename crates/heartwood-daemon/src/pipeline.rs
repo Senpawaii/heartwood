@@ -6,18 +6,23 @@
 
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use heartwood_adapter::{AdapterError, AgentAdapter, RunOutcome, RunRequest, RunStatus};
-use heartwood_core::{AgentChoice, Autonomy, Before, Effort, Seed, Usage};
+use heartwood_core::{AgentChoice, Autonomy, Before, Effort, Seed, Usage, Verdict};
 use heartwood_gate::{CheckOutcome, CheckResult, GateReport, run_gate};
-use heartwood_git::{Author, GitError};
+use heartwood_git::{Author, GitError, Snapshot};
 use heartwood_rings::{CheckRecord, Event, Recorder, RingError};
+use heartwood_verifier::{Change, Opinion, verify};
 use thiserror::Error;
 
 use crate::pr::{PrError, PrOpener, PullRequest};
 
-#[derive(Debug, Clone)]
+/// What one second opinion may cost, on top of the seed's own budget.
+pub const VERIFY_COST_USD: f64 = 2.0;
+
+#[derive(Clone)]
 pub struct PipelineConfig {
     /// Holds the shared clones and the per-seed worktrees.
     pub work_root: PathBuf,
@@ -27,6 +32,12 @@ pub struct PipelineConfig {
     /// Lines added after the commit message and PR body (for example attribution).
     pub trailer: String,
     pub author: Author,
+    /// Gives a second opinion on finished work, in shadow mode: it is written down and shown, and
+    /// changes nothing. It should be an agent that can only read.
+    pub verifier: Option<Arc<dyn AgentAdapter>>,
+    /// Told each line of the log as it happens. A run can take long, and may be stopped before it
+    /// returns.
+    pub on_line: fn(&str),
 }
 
 impl PipelineConfig {
@@ -38,6 +49,8 @@ impl PipelineConfig {
             max_attempts: 2,
             trailer: String::new(),
             author: Author::default(),
+            verifier: None,
+            on_line: |_| {},
         }
     }
 }
@@ -126,10 +139,12 @@ struct Journal<'a> {
     lines: Vec<String>,
     rings: &'a dyn Recorder,
     run: String,
+    on_line: fn(&str),
 }
 
 impl Journal<'_> {
     fn push(&mut self, line: String) {
+        (self.on_line)(&line);
         self.lines.push(line);
     }
 
@@ -174,7 +189,28 @@ pub struct SeedRun {
     pub agent: AgentChoice,
     /// What the agent said at the end of its last attempt: its own claim, not evidence.
     pub notes: String,
+    /// The second opinion, if one was asked for.
+    pub opinion: Option<Opinion>,
     pub log: Vec<String>,
+}
+
+impl SeedRun {
+    /// What the run cost, in words.
+    pub fn cost(&self) -> String {
+        let shown = |cost: Option<f64>| cost.map_or("unknown".into(), |c| format!("${c:.2}"));
+        let agent = if self.attempts == 0 {
+            shown(Some(0.0))
+        } else {
+            shown(self.usage.cost_usd)
+        };
+        match &self.opinion {
+            Some(opinion) => format!(
+                "{agent} plus {} for the second opinion",
+                shown(opinion.usage.as_ref().and_then(|u| u.cost_usd))
+            ),
+            None => agent,
+        }
+    }
 }
 
 pub fn run_seed(
@@ -205,6 +241,7 @@ pub fn run_seed(
         rings,
         // The same seed can run again, so its id alone does not name a run.
         run: format!("{}-{}", seed.id, started.as_millis()),
+        on_line: config.on_line,
     };
     // Nothing is spent on a run that cannot be recorded.
     rings.record(&log.run, &Event::Planted { seed: seed.clone() })?;
@@ -243,6 +280,7 @@ fn run_planted(
         gate: None,
         files: Vec::new(),
         notes: String::new(),
+        opinion: None,
         log: Vec::new(),
     };
     // An error after the agent started must not lose what was spent or what happened, so it
@@ -260,6 +298,14 @@ fn run_planted(
             message: error.to_string(),
         };
     }
+    // Sealed now, judged after the cleanup: the opinion may take long, and nothing should be left
+    // behind if the run is stopped meanwhile.
+    let to_judge = match (&run.outcome, config.verifier.as_deref()) {
+        (Outcome::PrOpened { url }, Some(verifier)) => {
+            Some((url.clone(), verifier, tree.snapshot(&config.work_root)))
+        }
+        _ => None,
+    };
     // Always, success or error: the directory and local branch must not outlive the run. A
     // pushed branch stays on the remote.
     // The one exception: a commit that could not be pushed lives only on its local branch, so
@@ -271,6 +317,14 @@ fn run_planted(
     };
     if let Err(error) = cleaned {
         log.push(format!("could not clean up the worktree: {error}"));
+    }
+    if let Some((url, verifier, snapshot)) = to_judge {
+        let opinion = second_opinion(seed, &run, verifier, snapshot, log);
+        let text = with_trailer(&opinion_comment(&opinion), &config.trailer);
+        if let Err(error) = prs.comment(&url, &text) {
+            log.push(format!("could not post the second opinion: {error}"));
+        }
+        run.opinion = Some(opinion);
     }
     Ok(run)
 }
@@ -545,6 +599,107 @@ fn check(
     Ok(report)
 }
 
+/// Asks the verifier about the published work. Whatever it says or fails to say, the run is done.
+fn second_opinion(
+    seed: &Seed,
+    run: &SeedRun,
+    verifier: &dyn AgentAdapter,
+    snapshot: Result<Snapshot, GitError>,
+    log: &mut Journal,
+) -> Opinion {
+    log.push(format!("asking {} for a second opinion", verifier.id()));
+    let choice = AgentChoice::default();
+    let opinion = match snapshot {
+        Ok(snapshot) => {
+            let results = run.gate.iter().flat_map(|report| &report.results);
+            let checks: Vec<String> = results.map(|r| r.name.clone()).collect();
+            let change = Change {
+                goal: &seed.goal,
+                constraints: &seed.constraints,
+                checks: &checks,
+                diff: &snapshot.diff,
+                files: &snapshot.path,
+            };
+            verify(&change, verifier, &choice, VERIFY_COST_USD)
+        }
+        // On record like any other, so that a verifier that never works is noticed.
+        Err(error) => {
+            let nothing = Usage {
+                cost_usd: Some(0.0),
+                ..Usage::default()
+            };
+            Opinion::inconclusive(error.to_string(), Some(nothing))
+        }
+    };
+    let mut opinion = opinion;
+    for finding in &mut opinion.findings {
+        for text in [
+            &mut finding.file,
+            &mut finding.summary,
+            &mut finding.scenario,
+        ] {
+            *text = printable(text);
+        }
+    }
+    log.record(&Event::Verified {
+        adapter: verifier.id().into(),
+        agent: verifier.resolve(&choice),
+        verdict: opinion.verdict,
+        reason: printable(&opinion.reason),
+        findings: opinion.findings.clone(),
+        usage: opinion.usage.clone(),
+    });
+    log.push(format!(
+        "second opinion (does not block): {}\n{}",
+        opinion.verdict.as_str(),
+        quoted(&describe_opinion(&opinion))
+    ));
+    opinion
+}
+
+fn opinion_comment(opinion: &Opinion) -> String {
+    let mut text = format!(
+        "## Second opinion: {}\n\nFrom an agent that did not write the change and could only read \
+         it. On trial: it blocks nothing yet.\n",
+        opinion.verdict.as_str()
+    );
+    // Why there is no answer may be an error message with paths of this machine in it, and
+    // comments can be public.
+    if opinion.verdict == Verdict::Inconclusive {
+        text.push_str("\nIt gave no usable answer. The log of the run says why.\n");
+        return text;
+    }
+    let details = describe_opinion(opinion);
+    if !details.is_empty() {
+        let _ = write!(text, "\n{}\n", fenced(&details));
+    }
+    text
+}
+
+/// Findings shown, and characters of each. Together less than `printable` lets through, so that
+/// nothing is cut without saying so.
+const FINDINGS_SHOWN: usize = 5;
+const FINDING_CHARS: usize = 700;
+
+fn describe_opinion(opinion: &Opinion) -> String {
+    let mut text = opinion.reason.clone();
+    for finding in opinion.findings.iter().take(FINDINGS_SHOWN) {
+        let line = finding.line.map_or(String::new(), |n| format!(":{n}"));
+        let whole = format!(
+            "{}{line}: {}\n  {}",
+            finding.file, finding.summary, finding.scenario
+        );
+        let shown: String = whole.chars().take(FINDING_CHARS).collect();
+        let cut = if shown.len() < whole.len() { "…" } else { "" };
+        let _ = write!(text, "\n- {shown}{cut}\n");
+    }
+    let more = opinion.findings.len().saturating_sub(FINDINGS_SHOWN);
+    if more > 0 {
+        let _ = write!(text, "\n{more} more in the record of the run.\n");
+    }
+    text
+}
+
 /// Commits what the gate passed, pushes the branch and opens the pull request.
 fn publish(
     seed: &Seed,
@@ -557,7 +712,6 @@ fn publish(
     let Some(report) = run.gate.as_ref() else {
         return Ok(());
     };
-    let body = with_trailer(&pr_body(seed, report, run), &config.trailer);
     let title = seed
         .pr_title
         .clone()
@@ -586,6 +740,7 @@ fn publish(
         return Ok(());
     }
     log.push(format!("pushed {}", tree.branch));
+    let body = with_trailer(&pr_body(seed, report, run), &config.trailer);
     let pr = PullRequest {
         title,
         body,
@@ -872,9 +1027,7 @@ fn pr_body(seed: &Seed, report: &GateReport, run: &SeedRun) -> String {
         run.agent.model.as_deref().unwrap_or("default"),
         run.agent.effort.map_or("default", Effort::as_str),
         run.attempts,
-        run.usage
-            .cost_usd
-            .map_or("unknown".to_string(), |c| format!("${c:.2}"))
+        run.cost()
     );
     body
 }
@@ -1567,6 +1720,110 @@ mod tests {
             .collect()
     }
 
+    /// A verifier with a fixed answer that notes what it was shown.
+    struct Judge {
+        answer: Result<String, ()>,
+        saw: Mutex<Vec<(String, Vec<String>)>>,
+    }
+    impl AgentAdapter for Judge {
+        fn id(&self) -> &'static str {
+            "judge"
+        }
+        fn detect(&self) -> Result<Detected, AdapterError> {
+            Ok(Detected {
+                version: "t".into(),
+            })
+        }
+        fn run(&self, request: &RunRequest) -> Result<RunOutcome, AdapterError> {
+            let mut files: Vec<_> = std::fs::read_dir(&request.workdir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            files.sort();
+            self.saw
+                .lock()
+                .unwrap()
+                .push((request.prompt.clone(), files));
+            let code = request.prompt.split("\"code\": \"").nth(1).unwrap()[..16].to_string();
+            Ok(RunOutcome {
+                status: RunStatus::Completed,
+                final_message: self
+                    .answer
+                    .clone()
+                    .map(|answer| answer.replace("CODE", &code))
+                    .map_err(|()| AdapterError::Parse("boom".into()))?,
+                usage: Usage {
+                    cost_usd: Some(0.2),
+                    ..Usage::default()
+                },
+                session_id: None,
+            })
+        }
+    }
+
+    #[test]
+    fn the_second_opinion_is_recorded_and_shown_and_blocks_nothing() {
+        let answers = [
+            Ok(r#"{"code":"CODE","goal_met":"yes","findings":[{"file":"done.txt","line":1,"summary":"IS-EMPTY","scenario":"always"}]}"#.to_string()),
+            Err(()),
+        ];
+        for (n, answer) in answers.into_iter().enumerate() {
+            let w = world(&format!("opinion{n}"));
+            let store = rings();
+            let agent = EditingAgent::new(0.1, |_, dir| {
+                std::fs::write(dir.join("done.txt"), "x").unwrap();
+            });
+            let judge = Arc::new(Judge {
+                answer: answer.clone(),
+                saw: Mutex::new(Vec::new()),
+            });
+            let mut cfg = config(&w);
+            cfg.verifier = Some(judge.clone());
+            let prs = FakePrOpener::default();
+            let seed = seed_for(&w, "so1", &["test", "-f", "done.txt"]);
+            let run = run_seed(&seed, &agent, &prs, &store, &cfg).unwrap();
+            assert!(
+                matches!(run.outcome, Outcome::PrOpened { .. }),
+                "{:?}",
+                run.log
+            );
+            assert_eq!(prs.opened.lock().unwrap().len(), 1);
+            let body = prs.comments.lock().unwrap()[0].clone();
+            let summary = &Report::new(&store.all().unwrap()).runs[0];
+            if answer.is_ok() {
+                assert!(body.contains("Second opinion: fail") && body.contains("IS-EMPTY"));
+                assert_eq!(summary.verdict, Some(heartwood_core::Verdict::Fail));
+                assert!((summary.verify_cost_usd - 0.2).abs() < 1e-9);
+                assert!(run.cost().contains("$0.10 plus $0.20"));
+            } else {
+                assert!(body.contains("Second opinion: inconclusive"), "{body}");
+                // The raw error is for the log, not for a comment that may be public.
+                assert!(!body.contains("boom"), "{body}");
+                assert!(run.log.iter().any(|line| line.contains("boom")));
+                assert!(summary.cost_incomplete());
+            }
+            let (prompt, files) = judge.saw.lock().unwrap()[0].clone();
+            assert!(files.contains(&"done.txt".to_string()) && !files.contains(&".git".into()));
+            assert!(prompt.contains("+++ b/done.txt"));
+            // The author's own account would steer it.
+            assert!(!prompt.contains("left alone"), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn a_long_opinion_says_what_it_leaves_out() {
+        let finding = heartwood_core::Finding {
+            summary: "x".repeat(2000),
+            ..Default::default()
+        };
+        let mut opinion = Opinion::inconclusive("", None);
+        opinion.verdict = Verdict::Fail;
+        opinion.findings = vec![finding; 7];
+        let text = opinion_comment(&opinion);
+        assert_eq!(text.matches('…').count(), 5);
+        assert!(text.contains("2 more in the record"), "{text}");
+    }
+
     #[test]
     fn every_stage_of_a_run_is_on_record() {
         let w = world("record");
@@ -1955,6 +2212,9 @@ mod tests {
     fn an_unsupported_repository_costs_nothing() {
         struct Never;
         impl PrOpener for Never {
+            fn comment(&self, _: &str, _: &str) -> Result<(), PrError> {
+                panic!("must not be called");
+            }
             fn supports(&self, _: &str) -> bool {
                 false
             }
