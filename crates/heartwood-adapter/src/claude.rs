@@ -136,7 +136,14 @@ impl ClaudeCodeAdapter {
             args.extend(["--model".into(), model.clone()]);
         }
         if let Some(effort) = request.effort {
-            args.extend(["--effort".into(), effort.as_str().into()]);
+            let effort = effort.as_str();
+            args.extend(["--effort".into(), effort.into()]);
+            // The flag alone loses to `CLAUDE_CODE_EFFORT_LEVEL` in the `env` of a settings file,
+            // including the one in the repository being worked on (seen on the real CLI).
+            // Settings given on the command line win over those files.
+            let settings =
+                serde_json::json!({ "env": { "CLAUDE_CODE_EFFORT_LEVEL": effort } }).to_string();
+            args.extend(["--settings".into(), settings]);
         }
         if let Some(turns) = request.max_turns {
             args.extend(["--max-turns".into(), turns.to_string()]);
@@ -361,6 +368,10 @@ mod tests {
         for pair in [
             ["--model", "sonnet"],
             ["--effort", "low"],
+            [
+                "--settings",
+                r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"low"}}"#,
+            ],
             ["--max-turns", "20"],
             ["--max-budget-usd", "2.5"],
         ] {

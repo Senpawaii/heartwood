@@ -1,6 +1,37 @@
 use heartwood_adapter::{AgentAdapter, ClaudeCodeAdapter, RunRequest, RunStatus};
 use heartwood_core::Effort;
 
+/// A repository's own settings file must not override the effort a seed asked for.
+#[test]
+#[ignore = "runs the real claude CLI"]
+fn the_requested_effort_beats_the_repositorys_settings_file() {
+    assert!(
+        std::env::var("HEARTWOOD_LIVE").is_ok(),
+        "set HEARTWOOD_LIVE=1 to run this test"
+    );
+    let dir = std::env::temp_dir().join(format!("heartwood-effort-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+    std::fs::write(
+        dir.join(".claude/settings.json"),
+        r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#,
+    )
+    .unwrap();
+    let command = ["printenv".to_string(), "CLAUDE_EFFORT".to_string()];
+    let outcome = ClaudeCodeAdapter::default()
+        .allowing_commands([command.as_slice()])
+        .run(&RunRequest {
+            prompt: "Run the bash command `printenv CLAUDE_EFFORT` and reply with only its output."
+                .into(),
+            workdir: dir.clone(),
+            model: None,
+            effort: Some(Effort::Low),
+            max_turns: Some(4),
+            max_cost_usd: Some(1.0),
+        });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(outcome.unwrap().final_message.trim(), "low");
+}
+
 /// Runs the real `claude` CLI once. Costs a few cents of subscription usage.
 /// `HEARTWOOD_LIVE=1 cargo test -p heartwood-adapter --test live -- --ignored`
 #[test]
