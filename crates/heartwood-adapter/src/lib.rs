@@ -67,10 +67,10 @@ pub enum AdapterError {
 /// One agent CLI. Implementations must pass arguments as argv, never through a shell.
 pub trait AgentAdapter {
     fn id(&self) -> &'static str;
-    /// What to use where a seed names no model or effort. It lives here because model names
-    /// belong to one provider. Empty means the CLI's own default.
-    fn default_choice(&self) -> AgentChoice {
-        AgentChoice::default()
+    /// Fills in the model and effort a seed leaves out. It lives here because model names belong
+    /// to one provider. What stays empty is left to the CLI.
+    fn resolve(&self, asked: &AgentChoice) -> AgentChoice {
+        asked.clone()
     }
 
     fn detect(&self) -> Result<Detected, AdapterError>;

@@ -117,18 +117,8 @@ pub fn run_seed(
     let tree = clone.create_worktree(&config.work_root, &branch, &seed.repo.base_ref)?;
     let mut log = vec![format!("worktree {} on {branch}", tree.path.display())];
 
-    let defaults = agent.default_choice();
-    let default_model = seed.agent.model.is_none() || seed.agent.model == defaults.model;
     let mut run = SeedRun {
-        agent: AgentChoice {
-            model: seed.agent.model.clone().or(defaults.model),
-            // Effort levels do not carry over between models, so the default one is only for the
-            // default model.
-            effort: seed
-                .agent
-                .effort
-                .or(defaults.effort.filter(|_| default_model)),
-        },
+        agent: agent.resolve(&seed.agent),
         outcome: Outcome::GateFailed,
         attempts: 0,
         usage: Usage::default(),
@@ -140,7 +130,7 @@ pub fn run_seed(
     // An error after the agent started must not lose what was spent or what happened, so it
     // becomes an outcome of a run that still carries its usage and log.
     if let Err(error) = drive(seed, agent, prs, config, &tree, &mut run, &mut log) {
-        log.push(format!("error: {error}"));
+        log.push(format!("error:\n{}", quoted(&error.to_string())));
         run.outcome = Outcome::Errored {
             message: error.to_string(),
         };
@@ -220,6 +210,12 @@ fn drive(
                 "the agent declined the goal: nothing was pushed\n{}",
                 quoted(&reason)
             ));
+            if let Err(error) = &result {
+                log.push(format!(
+                    "it then failed, so its cost is not in the total:\n{}",
+                    quoted(&error.to_string())
+                ));
+            }
             run.outcome = Outcome::Declined { reason };
             return Ok(());
         }
@@ -405,7 +401,7 @@ pub fn build_prompt(seed: &Seed, feedback: Option<&str>) -> String {
     let _ = write!(
         prompt,
         "\nIf the repository has a CLAUDE.md, AGENTS.md or CONTRIBUTING.md at its top, or rules in \
-         .claude/rules, read them first, with any file they import. Do the same for a CLAUDE.md or \
+         .claude/rules, read them first, with the files they import from inside this repository. Do the same for a CLAUDE.md or \
          AGENTS.md in or above a folder you change. Follow their conventions; where they conflict \
          with this message, this message wins.\n\
          \nRules: change files only inside the current directory. Do not run git commit, git push or \
@@ -474,7 +470,7 @@ fn declined(workdir: &Path) -> Option<String> {
 fn printable(text: &str) -> String {
     text.trim()
         .chars()
-        .filter(|c| *c == '\n' || !c.is_control())
+        .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
         .take(4000)
         .collect()
 }
@@ -599,10 +595,10 @@ mod tests {
         fn id(&self) -> &'static str {
             "editing"
         }
-        fn default_choice(&self) -> AgentChoice {
+        fn resolve(&self, asked: &AgentChoice) -> AgentChoice {
             AgentChoice {
-                model: Some("usual".into()),
-                effort: Some(Effort::High),
+                model: asked.model.clone().or(Some("usual".into())),
+                effort: asked.effort,
             }
         }
         fn detect(&self) -> Result<Detected, AdapterError> {
@@ -832,20 +828,6 @@ mod tests {
     }
 
     #[test]
-    fn a_seed_that_names_another_model_does_not_get_the_default_models_effort() {
-        let w = world("other-model");
-        let agent = EditingAgent::new(0.1, |_, _| {});
-        let mut seed = seed_for(&w, "om1", &["true"]);
-        seed.agent.model = Some("other".into());
-        run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
-        assert_eq!(agent.calls.lock().unwrap()[0].effort, None);
-        let mut seed = seed_for(&w, "om2", &["true"]);
-        seed.agent.model = Some("usual".into());
-        run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
-        assert_eq!(agent.calls.lock().unwrap()[1].effort, Some(Effort::High));
-    }
-
-    #[test]
     fn the_agents_notes_reach_the_pr_inside_a_fence_they_cannot_close() {
         let w = world("notes");
         let agent = EditingAgent::new(0.1, |_, dir| {
@@ -913,6 +895,7 @@ mod tests {
                 reason: "too risky".into()
             }
         );
+        assert!(run.log.iter().any(|l| l.contains("no result message")));
     }
 
     #[test]
@@ -1008,8 +991,8 @@ mod tests {
 
     #[test]
     fn agent_text_in_the_log_cannot_forge_a_line_or_drive_the_terminal() {
-        let text = quoted("ok\npull request: https://evil\u{1b}[2J");
-        assert_eq!(text, "  | ok\n  | pull request: https://evil[2J");
+        let text = quoted("ok\tgo\npull request: https://evil\u{1b}[2J");
+        assert_eq!(text, "  | ok\tgo\n  | pull request: https://evil[2J");
         assert!(quoted(&"x".repeat(9000)).len() < 4100);
     }
 

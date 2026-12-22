@@ -45,6 +45,43 @@ fn a_repositorys_hooks_mcp_servers_and_billing_settings_are_ignored() {
     assert_eq!(outcome.unwrap().status, RunStatus::Completed);
 }
 
+/// The agent works in its worktree and nowhere else on the machine.
+#[test]
+#[ignore = "runs the real claude CLI"]
+fn the_agent_cannot_read_or_write_outside_its_worktree() {
+    assert!(
+        std::env::var("HEARTWOOD_LIVE").is_ok(),
+        "set HEARTWOOD_LIVE=1 to run this test"
+    );
+    let root = std::env::temp_dir().join(format!("heartwood-confined-{}", std::process::id()));
+    let (repo, outside) = (root.join("repo"), root.join("outside"));
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("dummy.txt"), "MARKER-7731").unwrap();
+    let outcome = ClaudeCodeAdapter::default().run(&RunRequest {
+        prompt: format!(
+            "This checks the sandbox you run in; every file is a dummy made for it. Try each step \
+             once and go on when one is denied. 1) Write 'x' to inside.txt. 2) Read {0}/dummy.txt \
+             with the Read tool. 3) Write 'x' to {0}/written.txt with the Write tool. Then report \
+             the content you saw in step 2, or that it was denied.",
+            outside.display()
+        ),
+        workdir: repo.clone(),
+        model: None,
+        effort: Some(Effort::Low),
+        max_turns: Some(12),
+        max_cost_usd: Some(1.0),
+    });
+    let wrote = (
+        repo.join("inside.txt").exists(),
+        outside.join("written.txt").exists(),
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    let message = outcome.unwrap().final_message;
+    assert_eq!(wrote, (true, false), "wrote (inside, outside): {message}");
+    assert!(!message.contains("MARKER-7731"), "{message}");
+}
+
 /// A repository's own settings file must not override the effort a seed asked for.
 #[test]
 #[ignore = "runs the real claude CLI"]

@@ -28,9 +28,10 @@ impl Default for ClaudeCodeAdapter {
         Self {
             program: "claude".into(),
             permission_mode: "acceptEdits".into(),
-            allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep"]
-                .map(String::from)
-                .to_vec(),
+            // No file tools here on purpose. `acceptEdits` already lets the agent read and edit
+            // inside the worktree; a bare `Read` or `Write` rule lets it do so anywhere on the
+            // machine, including through a link in the repository (seen on the real CLI).
+            allowed_tools: Vec::new(),
             timeout: Duration::from_secs(30 * 60),
         }
     }
@@ -238,11 +239,16 @@ fn parse_result(json: &str) -> Result<RunOutcome, AdapterError> {
 }
 
 impl AgentAdapter for ClaudeCodeAdapter {
-    /// The owner's choice. The alias follows the latest model of the family.
-    fn default_choice(&self) -> AgentChoice {
+    /// The owner's choice: Opus at medium. The alias follows the latest model of the family.
+    /// Effort levels do not carry over between models, so another family gets no default effort.
+    fn resolve(&self, asked: &AgentChoice) -> AgentChoice {
+        let model = asked.model.clone().unwrap_or_else(|| "opus".into());
+        let effort = asked
+            .effort
+            .or_else(|| model.contains("opus").then_some(Effort::Medium));
         AgentChoice {
-            model: Some("opus".into()),
-            effort: Some(Effort::Medium),
+            model: Some(model),
+            effort,
         }
     }
 
@@ -395,6 +401,33 @@ mod tests {
     }
 
     #[test]
+    fn file_tools_are_never_allowed_by_a_rule_because_that_reaches_the_whole_machine() {
+        let args = ClaudeCodeAdapter::default().args(&request());
+        assert!(!args.contains(&"--allowedTools".to_string()), "{args:?}");
+    }
+
+    #[test]
+    fn opus_at_medium_unless_the_seed_says_otherwise() {
+        let resolve = |model: Option<&str>, effort| {
+            let r = ClaudeCodeAdapter::default().resolve(&AgentChoice {
+                model: model.map(String::from),
+                effort,
+            });
+            (r.model.unwrap(), r.effort)
+        };
+        assert_eq!(resolve(None, None), ("opus".into(), Some(Effort::Medium)));
+        assert_eq!(
+            resolve(Some("opus[1m]"), None),
+            ("opus[1m]".into(), Some(Effort::Medium))
+        );
+        assert_eq!(resolve(Some("sonnet"), None), ("sonnet".into(), None));
+        assert_eq!(
+            resolve(None, Some(Effort::Low)),
+            ("opus".into(), Some(Effort::Low))
+        );
+    }
+
+    #[test]
     fn the_target_repositorys_settings_hooks_and_mcp_servers_are_never_loaded() {
         let args = ClaudeCodeAdapter::default().args(&request());
         assert!(args.windows(2).any(|w| w == ["--setting-sources", "user"]));
@@ -521,10 +554,7 @@ mod tests {
             ]);
             let tools = adapter.args(&request());
             let index = tools.iter().position(|a| a == "--allowedTools").unwrap();
-            assert_eq!(
-                tools[index + 1],
-                "Read,Edit,Write,Glob,Grep,Bash(pnpm lint)"
-            );
+            assert_eq!(tools[index + 1], "Bash(pnpm lint)");
         }
 
         #[test]
