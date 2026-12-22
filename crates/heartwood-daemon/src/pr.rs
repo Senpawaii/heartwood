@@ -38,8 +38,15 @@ pub enum PrError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrState {
     Open,
-    Merged { at_ms: i64, commit: String },
-    Closed { at_ms: i64 },
+    /// `base` is the branch it was merged into.
+    Merged {
+        at_ms: i64,
+        commit: String,
+        base: String,
+    },
+    Closed {
+        at_ms: i64,
+    },
 }
 
 /// `owner`, `repo` and number of a GitHub pull request page.
@@ -118,9 +125,10 @@ struct GithubState {
     merged: Option<i64>,
     closed: Option<i64>,
     commit: Option<String>,
+    base: String,
 }
 
-const STATE_QUERY: &str = "def t: if . then fromdateiso8601 else null end; {state, merged: (.merged_at|t), closed: (.closed_at|t), commit: .merge_commit_sha}";
+const STATE_QUERY: &str = "def t: if . then fromdateiso8601 else null end; {state, merged: (.merged_at|t), closed: (.closed_at|t), commit: .merge_commit_sha, base: .base.ref}";
 
 fn read_state(text: &str) -> Result<PrState, PrError> {
     let unexpected = || PrError::Unexpected(text.chars().take(200).collect());
@@ -129,10 +137,12 @@ fn read_state(text: &str) -> Result<PrState, PrError> {
         GithubState {
             merged: Some(at),
             commit: Some(commit),
+            base,
             ..
         } => Ok(PrState::Merged {
             at_ms: at * 1000,
             commit,
+            base,
         }),
         GithubState {
             merged: None,
@@ -266,18 +276,19 @@ mod tests {
         let read = |text: &str| read_state(text).ok();
         // GitHub gives an open pull request a merge_commit_sha too (a trial merge).
         assert_eq!(
-            read(r#"{"state":"open","merged":null,"closed":null,"commit":"t"}"#),
+            read(r#"{"state":"open","merged":null,"closed":null,"commit":"t","base":"main"}"#),
             Some(PrState::Open)
         );
         assert_eq!(
-            read(r#"{"state":"closed","merged":5,"closed":5,"commit":"c"}"#),
+            read(r#"{"state":"closed","merged":5,"closed":5,"commit":"c","base":"main"}"#),
             Some(PrState::Merged {
                 at_ms: 5000,
-                commit: "c".into()
+                commit: "c".into(),
+                base: "main".into()
             })
         );
         assert_eq!(
-            read(r#"{"state":"closed","merged":null,"closed":7,"commit":null}"#),
+            read(r#"{"state":"closed","merged":null,"closed":7,"commit":null,"base":"main"}"#),
             Some(PrState::Closed { at_ms: 7000 })
         );
         assert_eq!(read(""), None);

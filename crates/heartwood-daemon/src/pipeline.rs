@@ -1526,6 +1526,9 @@ mod tests {
         run_seed(&seed, &agent, &prs, &store, &config(&w)).unwrap();
         git(&w.origin, &["branch", "-D", "heartwood/bh1"]);
         run_seed(&seed, &agent, &prs, &store, &config(&w)).unwrap();
+        // Refused, because the branch is there. It must not claim the pull request or end the
+        // search for it.
+        run_seed(&seed, &agent, &prs, &store, &config(&w)).unwrap_err();
         // A run that never committed anything has no pull request to look for.
         let nothing = EditingAgent::new(0.1, |_, _| {});
         let seed = seed_for(&w, "bh2", &["test", "-f", "x"]);
@@ -1534,7 +1537,10 @@ mod tests {
         sync(&store, &forge, &config(&w).work_root).unwrap();
         let runs = Report::new(&store.all().unwrap()).runs;
         let found: Vec<_> = runs.iter().map(|r| r.pr.as_deref()).collect();
-        assert_eq!(found, [None, Some("https://github.com/o/r/pull/8"), None]);
+        assert_eq!(
+            found,
+            [None, Some("https://github.com/o/r/pull/8"), None, None]
+        );
     }
 
     #[test]
@@ -1685,28 +1691,34 @@ mod tests {
         assert_eq!(state(), "pull request opened");
         *forge.0.lock().unwrap() = PrState::Closed { at_ms: 1 };
         assert_eq!(state(), "closed without merging");
-        *forge.0.lock().unwrap() = PrState::Open;
-        // Another one was opened from the same branch: that is the one to follow now.
-        assert_eq!(state(), "pull request opened");
+        // Another one was opened from the same branch: from then on that is the one to follow.
         let replaced = Report::new(&store.all().unwrap()).runs[0].pr.clone();
         assert_eq!(replaced.unwrap(), "https://github.com/o/r/pull/8");
-
+        *forge.0.lock().unwrap() = PrState::Open;
+        assert_eq!(state(), "pull request opened");
         let dir = w.root.join("merge");
         git(
             &w.root,
             &["clone", "-q", w.origin.to_str().unwrap(), "merge"],
         );
         git(&dir, &["merge", "-q", "--ff-only", "origin/heartwood/sy1"]);
-        git(&dir, &["push", "-q", "origin", "HEAD:main"]);
+        git(&dir, &["push", "-q", "origin", "HEAD:develop"]);
         *forge.0.lock().unwrap() = PrState::Merged {
             at_ms: 2,
             commit: git(&dir, &["rev-parse", "HEAD"]),
+            // Not the branch the seed named: it was retargeted.
+            base: "develop".into(),
         };
         assert_eq!(state(), "merged");
         git(&dir, &["revert", "--no-edit", "HEAD"]);
-        git(&dir, &["push", "-q", "origin", "HEAD:main"]);
+        git(&dir, &["push", "-q", "origin", "HEAD:develop"]);
         assert_eq!(state(), "reverted");
-        assert_eq!(kinds(&store).len(), before + 4);
+        assert_eq!(
+            &kinds(&store)[before..],
+            [
+                "closed", "opened", "closed", "reopened", "merged", "reverted"
+            ]
+        );
     }
 
     #[test]

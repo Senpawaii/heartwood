@@ -170,7 +170,8 @@ impl RunSummary {
         }
     }
 
-    fn apply(&mut self, event: &Event) {
+    /// Brings the summary up to date with one more event.
+    pub fn apply(&mut self, event: &Event) {
         match event {
             Event::Planted { seed } => {
                 self.seed.clone_from(&seed.id);
@@ -221,7 +222,14 @@ impl RunSummary {
                     self.first_try = None;
                 }
             }
-            Event::Merged { at_ms, commit } => {
+            Event::Merged {
+                at_ms,
+                commit,
+                base,
+            } => {
+                if let Some(base) = base {
+                    self.base.clone_from(base);
+                }
                 self.merged_ms = Some(*at_ms);
                 self.merge_commit = Some(commit.clone());
             }
@@ -279,6 +287,7 @@ mod tests {
         Event::Merged {
             at_ms,
             commit: "c".into(),
+            base: None,
         }
     }
 

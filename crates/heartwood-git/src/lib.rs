@@ -227,12 +227,18 @@ impl Merged<'_> {
                 if end >= 7 && self.commits.iter().any(|c| c.starts_with(&rest[..end])) {
                     return true;
                 }
-            } else if let Some(rest) = line.strip_prefix("Reverts ")
-                && rest.contains('#')
+            } else if let Some((repo, rest)) = line
+                .strip_prefix("Reverts ")
+                .and_then(|rest| rest.split_once('#'))
+                // `owner/repo#7`, or `#7` for this repository.
+                && !repo.contains(' ')
             {
-                named = true;
-                let after = rest.strip_prefix(self.pull_request);
-                if after.is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit())) {
+                let end = rest
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(rest.len());
+                named |= end > 0;
+                let (ours, number) = self.pull_request.split_once('#').unwrap_or_default();
+                if &rest[..end] == number && (repo.is_empty() || repo == ours) {
                     return true;
                 }
             }
@@ -1226,6 +1232,8 @@ mod tests {
             "Undo\n\nThis reverts commit def67890.",
             "Undo\n\nThis reverts commit abc1234 (fix: a, 2026-12-20).",
             "Revert it\n\nReverts o/r#7",
+            "Revert it\n\nReverts #7.",
+            "Revert \"fix: a\"\n\nReverts the change, see #9",
             "Revert \"fix: a (#7)\" (#9)",
             "Revert \"fix: a\" (#9)",
         ] {
@@ -1233,6 +1241,7 @@ mod tests {
         }
         for message in [
             "Revert it\n\nReverts o/r#71",
+            "Revert it\n\nReverts x/y#7",
             "Revert \"fix: b (#8)\"",
             "Revert \"Revert \"fix: a (#7)\"\"",
             "docs: This reverts commit abc12345 is what git writes",

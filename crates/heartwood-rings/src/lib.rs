@@ -66,8 +66,14 @@ pub enum Event {
     Opened { pr: String },
     /// The run ended.
     Finished { outcome: String, detail: String },
-    /// Seen on the forge later. `at_ms` is when it happened there, not when it was noticed.
-    Merged { at_ms: i64, commit: String },
+    /// Seen on the forge later. `at_ms` is when it happened there, not when it was noticed. `base`
+    /// is the branch it went into, which may not be the one the seed named.
+    Merged {
+        at_ms: i64,
+        commit: String,
+        #[serde(default)]
+        base: Option<String>,
+    },
     /// The pull request was closed without merging.
     Closed { at_ms: i64 },
     /// It was closed, and is open again.

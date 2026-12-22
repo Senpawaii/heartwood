@@ -6,7 +6,7 @@ use std::path::Path;
 use heartwood_git::SharedClone;
 use heartwood_rings::{Event, Recorder, Report, RingError, RingStore, RunSummary};
 
-use crate::pr::{PrState, PrWatcher, pull_request_parts};
+use crate::pr::{PrState, PrWatcher, github_slug, pull_request_parts};
 
 /// Records news about every run whose work was committed. One that cannot be looked up is reported
 /// in the returned lines and does not stop the others.
@@ -19,28 +19,24 @@ pub fn sync(
     // One fetch per repository, however many runs it has.
     let mut clones: HashMap<String, Result<SharedClone, String>> = HashMap::new();
     let runs = Report::new(&store.all()?).runs;
-    for (at, run) in runs.iter().enumerate() {
-        // A seed runs again only once its old branch is gone, so whatever is opened from that
+    for at in 0..runs.len() {
+        // A seed commits again only once its old branch is gone, so whatever is opened from that
         // branch after this belongs to the later run.
         let until = runs[at + 1..]
             .iter()
-            .find(|later| later.seed == run.seed && later.repo == run.repo)
+            .find(|later| later.branch.is_some() && same_seed(later, &runs[at]))
             .map_or(i64::MAX, |later| later.planted_ms);
-        let url = match find_pr(store, prs, run, until)? {
-            Ok(Some(url)) => url,
-            Ok(None) => continue,
-            Err(problem) => {
-                problems.push(format!("{}: {problem}", run.run));
-                continue;
-            }
+        let mut run = runs[at].clone();
+        let news = match find_pr(store, prs, &mut run, until)? {
+            Ok(()) => find_merge(store, prs, &mut run)?,
+            Err(problem) => Err(problem),
         };
-        let merge = match merge_commit(store, prs, run, &url)? {
-            Ok(Some(commit)) => commit,
-            Ok(None) => continue,
-            Err(problem) => {
-                problems.push(format!("{}: {problem}", run.run));
-                continue;
-            }
+        if let Err(problem) = news {
+            problems.push(format!("{}: {problem}", run.run));
+            continue;
+        }
+        let (Some(url), Some(merge)) = (&run.pr, &run.merge_commit) else {
+            continue;
         };
         if run.reverted {
             continue;
@@ -48,7 +44,7 @@ pub fn sync(
         let clone = clones.entry(run.repo.clone()).or_insert_with(|| {
             heartwood_git::ensure_clone(work_root, &run.repo).map_err(|e| e.to_string())
         });
-        match find_revert(clone, run, &url, &merge) {
+        match find_revert(clone, &run, url, merge) {
             Ok(Some(event)) => store.record(&run.run, &event)?,
             Ok(None) => {}
             Err(problem) => problems.push(format!(
@@ -60,67 +56,66 @@ pub fn sync(
     Ok(problems)
 }
 
-/// The run's pull request. If the run could not open it, or it was closed, someone may have opened
-/// one from its branch.
+/// The same repository can be written in several ways.
+fn same_seed(a: &RunSummary, b: &RunSummary) -> bool {
+    let repo = |run: &RunSummary| github_slug(&run.repo).ok_or_else(|| run.repo.clone());
+    a.seed == b.seed && repo(a) == repo(b)
+}
+
+/// Records an event and brings the summary up to date with it.
+fn note(store: &RingStore, run: &mut RunSummary, event: &Event) -> Result<(), RingError> {
+    store.record(&run.run, event)?;
+    run.apply(event);
+    Ok(())
+}
+
+/// Finds the run's pull request. If the run could not open it, or it was closed, someone may have
+/// opened one from its branch.
 fn find_pr(
     store: &RingStore,
     prs: &dyn PrWatcher,
-    run: &RunSummary,
+    run: &mut RunSummary,
     until_ms: i64,
-) -> Result<Result<Option<String>, String>, RingError> {
-    let Some(branch) = &run.branch else {
-        return Ok(Ok(None));
+) -> Result<Result<(), String>, RingError> {
+    let followed = run.pr.is_some() && (run.merged_ms.is_some() || !run.closed);
+    let Some(branch) = run.branch.as_ref().filter(|_| !followed) else {
+        return Ok(Ok(()));
     };
-    let settled = run.merged_ms.is_some() || !run.closed;
-    if run.pr.is_some() && settled {
-        return Ok(Ok(run.pr.clone()));
+    match prs.find(&run.repo, branch, run.planted_ms..until_ms) {
+        Ok(Some(pr)) if run.pr.as_ref() != Some(&pr) => note(store, run, &Event::Opened { pr })?,
+        Ok(_) => {}
+        Err(error) => return Ok(Err(error.to_string())),
     }
-    Ok(
-        match prs.find(&run.repo, branch, run.planted_ms..until_ms) {
-            Ok(Some(pr)) if run.pr.as_ref() != Some(&pr) => {
-                store.record(&run.run, &Event::Opened { pr: pr.clone() })?;
-                Ok(Some(pr))
-            }
-            Ok(found) => Ok(found.or_else(|| run.pr.clone())),
-            Err(error) => Err(error.to_string()),
-        },
-    )
+    Ok(Ok(()))
 }
 
-/// The commit the run was merged as, if it was. Asks the forge unless that is already recorded.
-fn merge_commit(
+/// Asks the forge what became of the pull request, unless its merge is already on record.
+fn find_merge(
     store: &RingStore,
     prs: &dyn PrWatcher,
-    run: &RunSummary,
-    url: &str,
-) -> Result<Result<Option<String>, String>, RingError> {
-    if run.merge_commit.is_some() {
-        return Ok(Ok(run.merge_commit.clone()));
-    }
-    Ok(match prs.state(url) {
-        Ok(PrState::Merged { at_ms, commit }) => {
-            let event = Event::Merged {
-                at_ms,
-                commit: commit.clone(),
-            };
-            store.record(&run.run, &event)?;
-            Ok(Some(commit))
-        }
+    run: &mut RunSummary,
+) -> Result<Result<(), String>, RingError> {
+    let Some(url) = run.pr.as_ref().filter(|_| run.merged_ms.is_none()) else {
+        return Ok(Ok(()));
+    };
+    let event = match prs.state(url) {
+        Ok(PrState::Merged {
+            at_ms,
+            commit,
+            base,
+        }) => Event::Merged {
+            at_ms,
+            commit,
+            base: Some(base),
+        },
         // A closed pull request can be opened again, so it is asked about every time.
-        Ok(PrState::Closed { at_ms }) => {
-            if !run.closed {
-                store.record(&run.run, &Event::Closed { at_ms })?;
-            }
-            Ok(None)
-        }
-        Ok(PrState::Open) => {
-            if run.closed {
-                store.record(&run.run, &Event::Reopened)?;
-            }
-            Ok(None)
-        }
-        Err(error) => Err(error.to_string()),
-    })
+        Ok(PrState::Closed { at_ms }) if !run.closed => Event::Closed { at_ms },
+        Ok(PrState::Open) if run.closed => Event::Reopened,
+        Ok(PrState::Closed { .. } | PrState::Open) => return Ok(Ok(())),
+        Err(error) => return Ok(Err(error.to_string())),
+    };
+    note(store, run, &event)?;
+    Ok(Ok(()))
 }
 
 fn find_revert(
