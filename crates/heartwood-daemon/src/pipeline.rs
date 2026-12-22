@@ -5,7 +5,7 @@
 //! check passed on the exact files that get committed.
 
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use heartwood_adapter::{AdapterError, AgentAdapter, RunRequest, RunStatus};
@@ -118,6 +118,7 @@ pub fn run_seed(
     let mut log = vec![format!("worktree {} on {branch}", tree.path.display())];
 
     let defaults = agent.default_choice();
+    let default_model = seed.agent.model.is_none() || seed.agent.model == defaults.model;
     let mut run = SeedRun {
         agent: AgentChoice {
             model: seed.agent.model.clone().or(defaults.model),
@@ -126,7 +127,7 @@ pub fn run_seed(
             effort: seed
                 .agent
                 .effort
-                .or(defaults.effort.filter(|_| seed.agent.model.is_none())),
+                .or(defaults.effort.filter(|_| default_model)),
         },
         outcome: Outcome::GateFailed,
         attempts: 0,
@@ -207,6 +208,17 @@ fn drive(
         // instead of after more paid attempts.
         tree.verify_branch()?;
 
+        // First, because an agent may be cut off right after declining, and a retry may decline on
+        // top of an earlier attempt's half-done change.
+        if let Some(reason) = declined(&tree.path) {
+            log.push(format!(
+                "the agent declined the goal: nothing was pushed\n{}",
+                quoted(&reason)
+            ));
+            run.outcome = Outcome::Declined { reason };
+            return Ok(());
+        }
+
         // An agent that was cut off left partial work. The gate is not asked about it: a weak
         // check could pass on half a change.
         if let RunStatus::Failed { reason } = outcome.status {
@@ -225,16 +237,6 @@ fn drive(
             "attempt {attempt}: agent finished, and says:\n{}",
             quoted(&run.notes)
         ));
-
-        // Said outright, because files cannot show it: a retry may decline on top of an earlier
-        // attempt's half-done change, or after a check it ran left output behind.
-        if declined(&run.notes) {
-            log.push("the agent declined the goal: nothing was pushed".into());
-            run.outcome = Outcome::Declined {
-                reason: printable(&run.notes),
-            };
-            return Ok(());
-        }
 
         // What the agent changed, before the checks run: the checks may create files of their
         // own (build output, caches) that must not end up in the commit.
@@ -379,7 +381,8 @@ pub fn build_prompt(seed: &Seed, feedback: Option<&str>) -> String {
     for check in &seed.done_when {
         let _ = writeln!(prompt, "- {}: {}", check.name, shell_words(&check.argv));
     }
-    prompt.push_str(
+    let _ = write!(
+        prompt,
         "\nIf the repository has a CLAUDE.md, AGENTS.md or CONTRIBUTING.md at its top, read it first and \
          follow its conventions; where it conflicts with this message, this message wins.\n\
          \nRules: change files only inside the current directory. Do not run git commit, git push or \
@@ -390,8 +393,9 @@ pub fn build_prompt(seed: &Seed, feedback: Option<&str>) -> String {
          command that passed unless you changed something since. If one is denied, move on: all of \
          them are run again after you finish, and that run decides.\n\
          \nIf the goal was already true before any change, contradicts the code, or is too \
-         risky, do not do it: that is a useful result. Begin your final message with `DECLINED:` and \
-         the reason. Every file change is then discarded. Do not use that word if you did the work.\n\
+         risky, do not do it: that is a useful result. Create the file {DECLINED_FILE} at the \
+         top of the repository with the reason in it, and stop. Every file change is then discarded, \
+         so never create that file if you did the work.\n\
          \nEnd with a short plain-text summary: what you changed, what is still weak or you could not \
          check, and any other work you noticed but left alone.\n",
     );
@@ -423,25 +427,23 @@ fn shell_words(argv: &[String]) -> String {
     argv.iter().map(word).collect::<Vec<_>>().join(" ")
 }
 
-/// Whether the agent used the marker [`build_prompt`] gives it for refusing a goal: a line that
-/// begins with `DECLINED:`, or a first line that begins with the word and then a dash or nothing.
-/// Markdown emphasis is ignored. Lines in lists and quotes do not count, so a summary can mention
-/// one declined detail without discarding finished work.
-fn declined(notes: &str) -> bool {
-    let after_marker = |line: &str| {
-        let plain = line.replace(['*', '_', '`', '#'], "");
-        plain
-            .trim()
-            .strip_prefix("DECLINED")
-            .map(|rest| rest.trim_start().to_string())
+/// The agent refuses a goal by creating this file with the reason in it. A file, because it is
+/// there or it is not: reading a refusal out of the final message guessed wrong in both
+/// directions. It works for any agent that can write files, and the run ends on it, so it is
+/// never committed.
+const DECLINED_FILE: &str = "HEARTWOOD_DECLINED.md";
+
+/// The reason, if the agent refused the goal.
+fn declined(workdir: &Path) -> Option<String> {
+    let path = workdir.join(DECLINED_FILE);
+    let kind = std::fs::symlink_metadata(&path).ok()?.file_type();
+    // Not followed if it is a link: the target could be any file on the machine.
+    let reason = if kind.is_file() {
+        std::fs::read(&path).unwrap_or_default()
+    } else {
+        Vec::new()
     };
-    let mut lines = notes.lines().filter(|line| !line.trim().is_empty());
-    let first = lines.next().and_then(after_marker);
-    first
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '-', '\u{2013}', '\u{2014}']))
-        || lines
-            .filter_map(after_marker)
-            .any(|rest| rest.starts_with(':'))
+    Some(printable(&String::from_utf8_lossy(&reason)))
 }
 
 /// Agent text made safe to show: bounded, and without control characters that could drive a
@@ -532,7 +534,6 @@ fn pr_body(seed: &Seed, report: &GateReport, run: &SeedRun) -> String {
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
-    use std::path::Path;
     use std::process::Command;
     use std::sync::Mutex;
 
@@ -549,7 +550,6 @@ mod tests {
         edit: Edit,
         cost: f64,
         fail_attempt: Option<u32>,
-        says: String,
         calls: Mutex<Vec<RunRequest>>,
     }
 
@@ -559,7 +559,6 @@ mod tests {
                 edit: Box::new(edit),
                 cost,
                 fail_attempt: None,
-                says: "left alone: ```x``` for @someone".into(),
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -602,7 +601,7 @@ mod tests {
             };
             Ok(RunOutcome {
                 status,
-                final_message: self.says.clone(),
+                final_message: "left alone: ```x``` for @someone".into(),
                 usage: Usage {
                     cost_usd: Some(self.cost),
                     ..Usage::default()
@@ -817,6 +816,10 @@ mod tests {
         seed.agent.model = Some("other".into());
         run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
         assert_eq!(agent.calls.lock().unwrap()[0].effort, None);
+        let mut seed = seed_for(&w, "om2", &["true"]);
+        seed.agent.model = Some("usual".into());
+        run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert_eq!(agent.calls.lock().unwrap()[1].effort, Some(Effort::High));
     }
 
     #[test]
@@ -842,9 +845,11 @@ mod tests {
             // The second attempt only leaves check output behind.
             let name = if n == 1 { "done.txt" } else { "report.xml" };
             std::fs::write(dir.join(name), "x").unwrap();
+            if n == 2 {
+                std::fs::write(dir.join(DECLINED_FILE), "too risky").unwrap();
+            }
         });
         agent.fail_attempt = Some(1);
-        agent.says = "**DECLINED**: too risky".into();
         let prs = FakePrOpener::default();
         let seed = seed_for(&w, "de1", &["test", "-f", "done.txt"]);
         let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
@@ -855,31 +860,19 @@ mod tests {
         );
         assert_eq!(run.attempts, 2);
         assert!(!pushed(&w, "heartwood/de1"));
-        assert!(agent.prompts()[0].contains("`DECLINED:`"));
+        assert!(agent.prompts()[0].contains(DECLINED_FILE));
     }
 
     #[test]
-    fn only_a_message_that_begins_with_the_marker_declines() {
-        for yes in [
-            "DECLINED: x",
-            "\n**DECLINED:** x",
-            "I looked into this.\n\nDECLINED: too risky",
-            "`DECLINED:` x",
-            "## DECLINED\n\nIt contradicts the code",
-            "DECLINED - too risky",
-        ] {
-            assert!(declined(yes), "{yes}");
-        }
-        for no in [
-            "",
-            "Done.\n- DECLINED: renaming the helper, out of scope",
-            "DECLINED nothing; all three files are updated",
-            "## DECLINED items\nNone",
-            "Declined to rename the helper; the goal is done",
-            "> DECLINED: quoted",
-        ] {
-            assert!(!declined(no), "{no}");
-        }
+    fn a_decline_link_is_not_followed() {
+        let w = world("link");
+        let secret = w.root.join("secret.txt");
+        std::fs::write(&secret, "SECRET").unwrap();
+        let dir = w.root.join("tree");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(declined(&dir), None);
+        std::os::unix::fs::symlink(&secret, dir.join(DECLINED_FILE)).unwrap();
+        assert_eq!(declined(&dir), Some(String::new()));
     }
 
     #[test]
