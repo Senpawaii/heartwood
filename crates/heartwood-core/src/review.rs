@@ -8,7 +8,7 @@ pub struct Finding {
     pub file: String,
     #[serde(default, deserialize_with = "line")]
     pub line: Option<u32>,
-    #[serde(deserialize_with = "text")]
+    #[serde(default, deserialize_with = "text")]
     pub summary: String,
     /// The input or state, and what goes wrong with it.
     #[serde(default, deserialize_with = "text")]

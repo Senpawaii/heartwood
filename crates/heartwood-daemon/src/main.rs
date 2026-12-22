@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -194,7 +195,11 @@ fn run(path: &str, work_root: &str) -> ExitCode {
     let agent = ClaudeCodeAdapter::default().allowing_commands(commands);
     let mut config = PipelineConfig::new(PathBuf::from(work_root));
     config.verifier = Some(Arc::new(ClaudeCodeAdapter::read_only()));
-    config.on_line = |line| println!("{line}");
+    // Not `println!`: it panics when nobody reads the output any more, and would end a run that is
+    // already paid for.
+    config.on_line = |line| {
+        let _ = writeln!(std::io::stdout(), "{line}");
+    };
     config.trailer = std::env::var("HEARTWOOD_TRAILER").unwrap_or_default();
     let rings = match std::fs::create_dir_all(work_root)
         .map_err(|e| e.to_string())

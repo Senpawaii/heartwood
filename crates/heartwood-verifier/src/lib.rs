@@ -9,6 +9,7 @@ use std::path::Path;
 use heartwood_adapter::{AgentAdapter, RunRequest, RunStatus};
 use heartwood_core::{AgentChoice, Finding, Usage, Verdict};
 use serde::Deserialize;
+use serde_json::Value;
 
 /// A larger change is not judged at all: a verdict on half of it would look like one on all of it.
 const MAX_DIFF_BYTES: usize = 300_000;
@@ -86,10 +87,10 @@ pub fn verify(
     }
     // Only an answer with the code is the verifier's own: one it quotes may have been planted in
     // the change. Of several, the worst counts.
-    all_json_in::<Answer>(&outcome.final_message)
-        .into_iter()
-        .filter(|answer| answer.code == code)
-        .map(|answer| answer.opinion(usage.clone()))
+    all_json_in::<Value>(&outcome.final_message)
+        .iter()
+        .filter(|answer| answer["code"] == code.as_str())
+        .map(|answer| read_answer(answer, usage.clone()))
         .max_by_key(|opinion| match opinion.verdict {
             Verdict::Fail => (2, opinion.findings.len()),
             Verdict::Inconclusive => (1, 0),
@@ -98,41 +99,49 @@ pub fn verify(
         .unwrap_or_else(|| Opinion::inconclusive("the verifier's answer could not be read", usage))
 }
 
-#[derive(Deserialize)]
-struct Answer {
-    code: String,
-    goal_met: GoalMet,
-    findings: Vec<Finding>,
+/// The verdict follows from what was found. The verifier is not asked for it, so it cannot name a
+/// bug and wave the change through. Odd forms are read as far as they make sense, and never as a
+/// pass.
+fn read_answer(answer: &Value, usage: Option<Usage>) -> Opinion {
+    let findings: Vec<Finding> = match &answer["findings"] {
+        Value::Array(items) => items.iter().map(read_finding).collect(),
+        Value::Null => Vec::new(),
+        other => vec![read_finding(other)],
+    };
+    let goal_met = match &answer["goal_met"] {
+        Value::Bool(met) => met.to_string(),
+        other => other.as_str().unwrap_or_default().trim().to_lowercase(),
+    };
+    let listed = answer["findings"].is_array();
+    let (verdict, reason) = match goal_met.as_str() {
+        _ if !findings.is_empty() => (Verdict::Fail, ""),
+        "no" | "false" => (Verdict::Fail, ""),
+        "yes" | "true" if listed => (Verdict::Pass, ""),
+        "unsure" => (
+            Verdict::Inconclusive,
+            "the verifier could not tell whether the goal is met",
+        ),
+        _ => (
+            Verdict::Inconclusive,
+            "the verifier's answer is not complete",
+        ),
+    };
+    Opinion {
+        verdict,
+        reason: reason.into(),
+        findings,
+        usage,
+    }
 }
 
-#[derive(Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-enum GoalMet {
-    Yes,
-    No,
-    Unsure,
-}
-
-impl Answer {
-    /// The verdict follows from what was found. The verifier is not asked for it, so it cannot
-    /// name a bug and wave the change through.
-    fn opinion(self, usage: Option<Usage>) -> Opinion {
-        let (verdict, reason) = if self.goal_met == GoalMet::No || !self.findings.is_empty() {
-            (Verdict::Fail, String::new())
-        } else if self.goal_met == GoalMet::Unsure {
-            (
-                Verdict::Inconclusive,
-                "the verifier could not tell whether the goal is met".to_string(),
-            )
-        } else {
-            (Verdict::Pass, String::new())
-        };
-        Opinion {
-            verdict,
-            reason,
-            findings: self.findings,
-            usage,
-        }
+fn read_finding(item: &Value) -> Finding {
+    match serde_json::from_value::<Finding>(item.clone()) {
+        Ok(finding) if !finding.summary.is_empty() => finding,
+        // In a form of its own. Kept as it is rather than lost.
+        _ => Finding {
+            summary: item.to_string(),
+            ..Finding::default()
+        },
     }
 }
 
@@ -295,6 +304,32 @@ pub(crate) mod tests {
         let answer = "The config is `{x}`.\n```json\n{\"code\":\"CODE\",\"goal_met\":\"yes\",\"findings\":[{\"summary\":\"uses {braces}\"}]}\n```\nDone {ok}.";
         let opinion = ask(answer);
         assert_eq!(opinion.findings[0].summary, "uses {braces}");
+    }
+
+    #[test]
+    fn an_answer_in_an_odd_form_keeps_its_findings_and_is_never_a_pass() {
+        for answer in [
+            r#"{"code":"CODE","goal_met":"yes","findings":[{"file":"a","description":"LOSS"}]}"#,
+            r#"{"code":"CODE","goal_met":"No","findings":["LOSS"]}"#,
+            r#"{"code":"CODE","findings":{"summary":"LOSS"}}"#,
+        ] {
+            let opinion = ask(answer);
+            assert_eq!(opinion.verdict, Verdict::Fail, "{answer}");
+            assert!(opinion.findings[0].summary.contains("LOSS"), "{answer}");
+        }
+        assert_eq!(
+            ask(r#"{"code":"CODE","goal_met":false,"findings":null}"#).verdict,
+            Verdict::Fail
+        );
+        let draft = r#"{"code":"CODE","goal_met":"yes","findings":[]}"#;
+        for unclear in [
+            r#"{"code":"CODE","goal_met":"yes"}"#,
+            r#"{"code":"CODE","goal_met":"partly","findings":[]}"#,
+        ] {
+            let both = format!("{draft} {unclear}");
+            assert_eq!(ask(unclear).verdict, Verdict::Inconclusive, "{unclear}");
+            assert_eq!(ask(&both).verdict, Verdict::Inconclusive, "{unclear}");
+        }
     }
 
     #[test]
