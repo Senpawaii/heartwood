@@ -132,7 +132,14 @@ pub fn run_seed(
     };
     // An error after the agent started must not lose what was spent or what happened, so it
     // becomes an outcome of a run that still carries its usage and log.
-    if let Err(error) = drive(seed, agent, prs, config, &tree, &mut run, &mut log) {
+    let result = baseline(seed, config, &clone, &mut log).and_then(|problem| match problem {
+        Some(reason) => {
+            run.outcome = Outcome::NotReady { reason };
+            Ok(())
+        }
+        None => drive(seed, agent, prs, config, &tree, &mut run, &mut log),
+    });
+    if let Err(error) = result {
         log.push(format!("error:\n{}", quoted(&error.to_string())));
         run.outcome = Outcome::Errored {
             message: error.to_string(),
@@ -164,10 +171,6 @@ fn drive(
     run: &mut SeedRun,
     log: &mut Vec<String>,
 ) -> Result<(), PipelineError> {
-    if let Some(reason) = baseline(seed, config, tree, log)? {
-        run.outcome = Outcome::NotReady { reason };
-        return Ok(());
-    }
     agent.prepare(&tree.path)?;
     let mut feedback: Option<String> = None;
     let mut stopped_early: Option<String> = None;
@@ -280,7 +283,25 @@ fn drive(
 
 /// Runs the checks on the untouched repository, before anything is paid for. Returns what is
 /// wrong, if the agent could not succeed or its success would prove nothing.
+///
+/// In a worktree of its own that is then thrown away: git-ignored output (a build of the old
+/// code, a cache) would otherwise reach the agent's worktree and change what its checks say.
 fn baseline(
+    seed: &Seed,
+    config: &PipelineConfig,
+    clone: &heartwood_git::SharedClone,
+    log: &mut Vec<String>,
+) -> Result<Option<String>, PipelineError> {
+    let branch = format!("heartwood-before/{}", seed.id);
+    let tree = clone.create_worktree(&config.work_root, &branch, &seed.repo.base_ref)?;
+    let problem = find_problem(seed, config, &tree, log);
+    if let Err(error) = tree.discard() {
+        log.push(format!("could not clean up the trial worktree: {error}"));
+    }
+    problem
+}
+
+fn find_problem(
     seed: &Seed,
     config: &PipelineConfig,
     tree: &heartwood_git::Worktree,
@@ -303,10 +324,7 @@ fn baseline(
     let mut problems = Vec::new();
     for (check, result) in seed.done_when.iter().zip(&report.results) {
         let missing_program = matches!(result.outcome, CheckOutcome::NotRunnable { .. })
-            && check
-                .argv
-                .first()
-                .is_some_and(|program| !program.contains('/'));
+            && !check.argv.first().is_some_and(|p| could_be_created(p));
         let problem = match (check.before, &result.outcome) {
             (Before::Passes, CheckOutcome::Passed) => None,
             (Before::Passes, outcome) => Some(format!(
@@ -332,7 +350,7 @@ fn baseline(
         problems.extend(problem);
     }
     // The other checks leave git-ignored output behind (a build, a cache). If that alone makes a
-    // goal check pass, it would pass later whatever the agent did.
+    // goal check pass, it would pass on the agent's second attempt whatever the agent did.
     if problems.is_empty() {
         let goal: Vec<_> = seed
             .done_when
@@ -358,6 +376,11 @@ fn baseline(
         return Ok(None);
     }
     Ok(Some(problems.join("; ")))
+}
+
+/// Whether the program is a path inside the repository, which the agent may be asked to add.
+fn could_be_created(program: &str) -> bool {
+    program.contains('/') && !program.starts_with('/') && !program.contains("..")
 }
 
 const NO_PROOF: &str = "No check failed before the work, so the checks show that nothing broke, not that the goal was met.";
@@ -1116,6 +1139,7 @@ mod tests {
         for (id, argv, expected) in [
             ("va1", vec!["test", "-d", "."], "already passes"),
             ("va2", vec!["no-such-program-here"], "install its program"),
+            ("va3", vec!["/no/such/tool"], "install its program"),
         ] {
             let seed = seed_for(&w, id, &argv);
             let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
@@ -1187,11 +1211,23 @@ mod tests {
     }
 
     #[test]
-    fn files_the_first_run_of_the_checks_leaves_are_not_mistaken_for_the_agents_work() {
-        let w = world("baseline-junk");
-        let agent = EditingAgent::new(0.1, |_, _| {});
-        let mut seed = seed_for(&w, "bj1", &["sh", "-c", "echo x > junk.txt"]);
+    fn nothing_the_trial_run_leaves_behind_reaches_the_agent() {
+        let w = world("trial");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            let seen: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with("trial"))
+                .collect();
+            assert!(seen.is_empty(), "{seen:?}");
+        });
+        // One plain file, and one hidden by an ignore rule.
+        let script = "mkdir trial-out && echo '*' > trial-out/.gitignore && echo x > trial.txt";
+        let mut seed = seed_for(&w, "tr1", &["sh", "-c", script]);
         seed.done_when[0].before = Before::Passes;
+        let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert_eq!(run.outcome, Outcome::NoChanges, "{:?}", run.log);
+        // And it can be run again: the trial's own folder and branch are gone too.
         let run = run_seed(&seed, &agent, &FakePrOpener::default(), &config(&w)).unwrap();
         assert_eq!(run.outcome, Outcome::NoChanges, "{:?}", run.log);
     }
