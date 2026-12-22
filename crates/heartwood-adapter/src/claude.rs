@@ -1,7 +1,7 @@
 use std::process::Command;
 use std::time::Duration;
 
-use heartwood_core::Usage;
+use heartwood_core::{AgentChoice, Effort, Usage};
 use serde::Deserialize;
 
 use crate::{AdapterError, AgentAdapter, Detected, RunOutcome, RunRequest, RunStatus};
@@ -28,9 +28,10 @@ impl Default for ClaudeCodeAdapter {
         Self {
             program: "claude".into(),
             permission_mode: "acceptEdits".into(),
-            allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep"]
-                .map(String::from)
-                .to_vec(),
+            // No file tools here on purpose. `acceptEdits` already lets the agent read and edit
+            // inside the worktree; a bare `Read` or `Write` rule lets it do so anywhere on the
+            // machine, including through a link in the repository (seen on the real CLI).
+            allowed_tools: Vec::new(),
             timeout: Duration::from_secs(30 * 60),
         }
     }
@@ -128,12 +129,25 @@ impl ClaudeCodeAdapter {
         let mut args: Vec<String> = ["-p", "--output-format", "json", "--no-session-persistence"]
             .map(String::from)
             .to_vec();
+        // Without these two, a hook or MCP server committed in the repository being worked on runs
+        // as the owner, with no trust prompt (seen on the real CLI).
+        args.extend(["--setting-sources", "user", "--strict-mcp-config"].map(String::from));
         args.extend(["--permission-mode".into(), self.permission_mode.clone()]);
         if !self.allowed_tools.is_empty() {
             args.extend(["--allowedTools".into(), self.allowed_tools.join(",")]);
         }
         if let Some(model) = &request.model {
             args.extend(["--model".into(), model.clone()]);
+        }
+        if let Some(effort) = request.effort {
+            let effort = effort.as_str();
+            args.extend(["--effort".into(), effort.into()]);
+            // The flag alone loses to `CLAUDE_CODE_EFFORT_LEVEL` in the `env` of a settings file
+            // (seen on the real CLI), such as the user's own, which still applies.
+            // Settings given on the command line win over those files.
+            let settings =
+                serde_json::json!({ "env": { "CLAUDE_CODE_EFFORT_LEVEL": effort } }).to_string();
+            args.extend(["--settings".into(), settings]);
         }
         if let Some(turns) = request.max_turns {
             args.extend(["--max-turns".into(), turns.to_string()]);
@@ -153,6 +167,10 @@ impl ClaudeCodeAdapter {
             .current_dir(&request.workdir);
         for name in BILLING_ENV {
             command.env_remove(name);
+        }
+        // This variable outranks `--effort`, so it would silently override what the seed asked for.
+        if request.effort.is_some() {
+            command.env_remove("CLAUDE_CODE_EFFORT_LEVEL");
         }
         command
     }
@@ -221,6 +239,19 @@ fn parse_result(json: &str) -> Result<RunOutcome, AdapterError> {
 }
 
 impl AgentAdapter for ClaudeCodeAdapter {
+    /// The owner's choice: Opus at medium. The alias follows the latest model of the family.
+    /// Effort levels do not carry over between models, so another family gets no default effort.
+    fn resolve(&self, asked: &AgentChoice) -> AgentChoice {
+        let model = asked.model.clone().unwrap_or_else(|| "opus".into());
+        let effort = asked
+            .effort
+            .or_else(|| model.contains("opus").then_some(Effort::Medium));
+        AgentChoice {
+            model: Some(model),
+            effort,
+        }
+    }
+
     fn id(&self) -> &'static str {
         "claude-code"
     }
@@ -301,6 +332,7 @@ mod tests {
             prompt: "do it".into(),
             workdir: PathBuf::from("."),
             model: None,
+            effort: None,
             max_turns: None,
             max_cost_usd: None,
         }
@@ -345,12 +377,18 @@ mod tests {
     fn args_never_include_the_prompt_and_apply_limits() {
         let mut r = request();
         r.model = Some("sonnet".into());
+        r.effort = Some(heartwood_core::Effort::Low);
         r.max_turns = Some(20);
         r.max_cost_usd = Some(2.5);
         let args = ClaudeCodeAdapter::default().args(&r);
         assert!(!args.iter().any(|a| a.contains("do it")));
         for pair in [
             ["--model", "sonnet"],
+            ["--effort", "low"],
+            [
+                "--settings",
+                r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"low"}}"#,
+            ],
             ["--max-turns", "20"],
             ["--max-budget-usd", "2.5"],
         ] {
@@ -360,6 +398,57 @@ mod tests {
             );
         }
         assert!(args.contains(&"--no-session-persistence".to_string()));
+    }
+
+    #[test]
+    fn file_tools_are_never_allowed_by_a_rule_because_that_reaches_the_whole_machine() {
+        let args = ClaudeCodeAdapter::default().args(&request());
+        assert!(!args.contains(&"--allowedTools".to_string()), "{args:?}");
+    }
+
+    #[test]
+    fn opus_at_medium_unless_the_seed_says_otherwise() {
+        let resolve = |model: Option<&str>, effort| {
+            let r = ClaudeCodeAdapter::default().resolve(&AgentChoice {
+                model: model.map(String::from),
+                effort,
+            });
+            (r.model.unwrap(), r.effort)
+        };
+        assert_eq!(resolve(None, None), ("opus".into(), Some(Effort::Medium)));
+        assert_eq!(
+            resolve(Some("opus[1m]"), None),
+            ("opus[1m]".into(), Some(Effort::Medium))
+        );
+        assert_eq!(resolve(Some("sonnet"), None), ("sonnet".into(), None));
+        assert_eq!(
+            resolve(None, Some(Effort::Low)),
+            ("opus".into(), Some(Effort::Low))
+        );
+    }
+
+    #[test]
+    fn the_target_repositorys_settings_hooks_and_mcp_servers_are_never_loaded() {
+        let args = ClaudeCodeAdapter::default().args(&request());
+        assert!(args.windows(2).any(|w| w == ["--setting-sources", "user"]));
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
+    }
+
+    #[test]
+    fn a_requested_effort_cannot_be_overridden_by_the_environment() {
+        let removes = |request: &RunRequest| {
+            ClaudeCodeAdapter::default()
+                .command(request)
+                .get_envs()
+                .any(|(k, v)| k == "CLAUDE_CODE_EFFORT_LEVEL" && v.is_none())
+        };
+        let mut r = request();
+        assert!(
+            !removes(&r),
+            "without a requested effort the user's default stands"
+        );
+        r.effort = Some(heartwood_core::Effort::Low);
+        assert!(removes(&r));
     }
 
     #[test]
@@ -465,10 +554,7 @@ mod tests {
             ]);
             let tools = adapter.args(&request());
             let index = tools.iter().position(|a| a == "--allowedTools").unwrap();
-            assert_eq!(
-                tools[index + 1],
-                "Read,Edit,Write,Glob,Grep,Bash(pnpm lint)"
-            );
+            assert_eq!(tools[index + 1], "Bash(pnpm lint)");
         }
 
         #[test]

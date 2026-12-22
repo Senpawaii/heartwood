@@ -63,6 +63,7 @@ mod tests {
             prompt: "p".into(),
             workdir: PathBuf::from("/w"),
             model: None,
+            effort: None,
             max_turns: None,
             max_cost_usd: None,
         }

@@ -3,7 +3,7 @@ mod fake;
 
 use std::path::{Path, PathBuf};
 
-use heartwood_core::Usage;
+use heartwood_core::{AgentChoice, Effort, Usage};
 use thiserror::Error;
 
 pub use claude::ClaudeCodeAdapter;
@@ -14,6 +14,7 @@ pub struct RunRequest {
     pub prompt: String,
     pub workdir: PathBuf,
     pub model: Option<String>,
+    pub effort: Option<Effort>,
     pub max_turns: Option<u32>,
     pub max_cost_usd: Option<f64>,
 }
@@ -66,6 +67,11 @@ pub enum AdapterError {
 /// One agent CLI. Implementations must pass arguments as argv, never through a shell.
 pub trait AgentAdapter {
     fn id(&self) -> &'static str;
+    /// Fills in the model and effort a seed leaves out. It lives here because model names belong
+    /// to one provider. What stays empty is left to the CLI.
+    fn resolve(&self, asked: &AgentChoice) -> AgentChoice {
+        asked.clone()
+    }
 
     fn detect(&self) -> Result<Detected, AdapterError>;
 

@@ -5,11 +5,11 @@
 //! check passed on the exact files that get committed.
 
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use heartwood_adapter::{AdapterError, AgentAdapter, RunRequest, RunStatus};
-use heartwood_core::{Autonomy, Seed, Usage};
+use heartwood_core::{AgentChoice, Autonomy, Effort, Seed, Usage};
 use heartwood_gate::{CheckOutcome, CheckResult, GateReport, run_gate};
 use heartwood_git::{Author, GitError};
 use thiserror::Error;
@@ -60,6 +60,9 @@ pub enum Outcome {
     GateFailed,
     /// The agent changed nothing. Nothing was pushed.
     NoChanges,
+    /// The agent said the goal should not be done as asked (already true, contradicts the code,
+    /// too risky) and why. Nothing was pushed, and any files it had changed were discarded.
+    Declined { reason: String },
     /// The seed's cost budget ran out (or could not be measured) before the checks passed.
     /// Nothing was pushed.
     BudgetExhausted,
@@ -83,6 +86,10 @@ pub struct SeedRun {
     /// The last gate report, if the gate ran.
     pub gate: Option<GateReport>,
     pub files: Vec<String>,
+    /// The model and effort asked for: the seed's, or else the adapter's default.
+    pub agent: AgentChoice,
+    /// What the agent said at the end of its last attempt: its own claim, not evidence.
+    pub notes: String,
     pub log: Vec<String>,
 }
 
@@ -111,17 +118,19 @@ pub fn run_seed(
     let mut log = vec![format!("worktree {} on {branch}", tree.path.display())];
 
     let mut run = SeedRun {
+        agent: agent.resolve(&seed.agent),
         outcome: Outcome::GateFailed,
         attempts: 0,
         usage: Usage::default(),
         gate: None,
         files: Vec::new(),
+        notes: String::new(),
         log: Vec::new(),
     };
     // An error after the agent started must not lose what was spent or what happened, so it
     // becomes an outcome of a run that still carries its usage and log.
     if let Err(error) = drive(seed, agent, prs, config, &tree, &mut run, &mut log) {
-        log.push(format!("error: {error}"));
+        log.push(format!("error:\n{}", quoted(&error.to_string())));
         run.outcome = Outcome::Errored {
             message: error.to_string(),
         };
@@ -152,6 +161,13 @@ fn drive(
     run: &mut SeedRun,
     log: &mut Vec<String>,
 ) -> Result<(), PipelineError> {
+    // Before anything is paid for: the file would make every run look like a refusal.
+    if declined(&tree.path).is_some() {
+        return Err(PipelineError::Unsupported(format!(
+            "the repository already contains {DECLINED_FILE}, which the agent creates to refuse a goal: remove it from {}",
+            seed.repo.base_ref
+        )));
+    }
     agent.prepare(&tree.path)?;
     let mut feedback: Option<String> = None;
     let mut stopped_early: Option<String> = None;
@@ -174,14 +190,36 @@ fn drive(
         run.attempts += 1;
         let attempt = run.attempts;
         log.push(format!("attempt {attempt}: running {}", agent.id()));
-        let outcome = agent.run(&RunRequest {
+        let result = agent.run(&RunRequest {
             prompt: build_prompt(seed, feedback.as_deref()),
             workdir: tree.path.clone(),
-            model: None,
+            model: run.agent.model.clone(),
+            effort: run.agent.effort,
             max_turns: seed.budget.max_turns,
             max_cost_usd: remaining,
-        })?;
-        run.usage.add(&outcome.usage);
+        });
+        // First, because an agent may be cut off, time out or crash right after declining, and a
+        // retry may decline on top of an earlier attempt's half-done change.
+        let refusal = declined(&tree.path);
+        if let Ok(outcome) = &result {
+            run.usage.add(&outcome.usage);
+            run.notes.clone_from(&outcome.final_message);
+        }
+        if let Some(reason) = refusal {
+            log.push(format!(
+                "the agent declined the goal: nothing was pushed\n{}",
+                quoted(&reason)
+            ));
+            if let Err(error) = &result {
+                log.push(format!(
+                    "it then failed, so its cost is not in the total:\n{}",
+                    quoted(&error.to_string())
+                ));
+            }
+            run.outcome = Outcome::Declined { reason };
+            return Ok(());
+        }
+        let outcome = result?;
         cost_unreported |= outcome.usage.cost_usd.is_none();
         // Right away, so an agent that left its branch or rewrote history fails the run now
         // instead of after more paid attempts.
@@ -190,7 +228,10 @@ fn drive(
         // An agent that was cut off left partial work. The gate is not asked about it: a weak
         // check could pass on half a change.
         if let RunStatus::Failed { reason } = outcome.status {
-            log.push(format!("attempt {attempt}: agent stopped early: {reason}"));
+            log.push(format!(
+                "attempt {attempt}: agent stopped early:\n{}",
+                quoted(&reason)
+            ));
             feedback = Some(format!(
                 "Your previous attempt stopped before finishing ({reason}). Continue from the current files."
             ));
@@ -198,7 +239,10 @@ fn drive(
             continue;
         }
         stopped_early = None;
-        log.push(format!("attempt {attempt}: agent finished"));
+        log.push(format!(
+            "attempt {attempt}: agent finished, and says:\n{}",
+            quoted(&run.notes)
+        ));
 
         // What the agent changed, before the checks run: the checks may create files of their
         // own (build output, caches) that must not end up in the commit.
@@ -208,23 +252,7 @@ fn drive(
             run.outcome = Outcome::NoChanges;
             return Ok(());
         }
-        let before = tree.fingerprint(&changed)?;
-        let mut report = run_gate(&seed.done_when, &tree.path, config.check_timeout);
-        // What the checks left behind goes now, so it can neither be committed nor carry into
-        // the next attempt; and if they rewrote the agent's files, what was verified is not what
-        // would be committed, so that is a failure, not a pass.
-        let rewritten = tree.fingerprint(&changed)? != before;
-        tree.restore_outside(&changed)?;
-        if rewritten {
-            report.results.push(CheckResult {
-                name: "checks leave the agent's files alone".into(),
-                outcome: CheckOutcome::Failed {
-                    reason: "a check rewrote files the agent changed (a formatter, codegen or lockfile update?): make the change so the check has nothing to rewrite".into(),
-                },
-                duration_ms: 0,
-                output_tail: String::new(),
-            });
-        }
+        let report = check(seed, config, tree, &changed)?;
         for result in &report.results {
             log.push(format!("check {}: {}", result.name, result.outcome));
         }
@@ -250,6 +278,33 @@ fn drive(
     publish(seed, tree, run, config, prs, log)
 }
 
+/// Runs the gate on the agent's work and puts back everything the checks did to the tree.
+fn check(
+    seed: &Seed,
+    config: &PipelineConfig,
+    tree: &heartwood_git::Worktree,
+    changed: &[String],
+) -> Result<GateReport, PipelineError> {
+    let before = tree.fingerprint(changed)?;
+    let mut report = run_gate(&seed.done_when, &tree.path, config.check_timeout);
+    // What the checks left behind goes now, so it can neither be committed nor carry into
+    // the next attempt; and if they rewrote the agent's files, what was verified is not what
+    // would be committed, so that is a failure, not a pass.
+    let rewritten = tree.fingerprint(changed)? != before;
+    tree.restore_outside(changed)?;
+    if rewritten {
+        report.results.push(CheckResult {
+            name: "checks leave the agent's files alone".into(),
+            outcome: CheckOutcome::Failed {
+                reason: "a check rewrote files the agent changed (a formatter, codegen or lockfile update?): make the change so the check has nothing to rewrite".into(),
+            },
+            duration_ms: 0,
+            output_tail: String::new(),
+        });
+    }
+    Ok(report)
+}
+
 /// Commits what the gate passed, pushes the branch and opens the pull request.
 fn publish(
     seed: &Seed,
@@ -262,10 +317,7 @@ fn publish(
     let Some(report) = run.gate.as_ref() else {
         return Ok(());
     };
-    let body = with_trailer(
-        &pr_body(seed, report, &run.usage, run.attempts, &run.files),
-        &config.trailer,
-    );
+    let body = with_trailer(&pr_body(seed, report, run), &config.trailer);
     let title = seed
         .pr_title
         .clone()
@@ -344,19 +396,92 @@ pub fn build_prompt(seed: &Seed, feedback: Option<&str>) -> String {
     }
     prompt.push_str("\nThe work is finished only when every one of these commands exits 0:\n");
     for check in &seed.done_when {
-        let _ = writeln!(prompt, "- {}: {}", check.name, check.argv.join(" "));
+        let _ = writeln!(prompt, "- {}: {}", check.name, shell_words(&check.argv));
     }
-    prompt.push_str(
-        "\nRules: change files only inside the current directory. Do not run git commit, git push or \
-         git checkout: the commit is made for you. Run the commands above yourself when you can and \
-         fix what they report. Keep the change as small as the goal allows.\n",
+    let _ = write!(
+        prompt,
+        "\nIf the repository has a CLAUDE.md, AGENTS.md or CONTRIBUTING.md at its top, or rules in \
+         .claude/rules, read them first, with the files they import from inside this repository. Do the same for a CLAUDE.md or \
+         AGENTS.md in or above a folder you change. Follow their conventions; where they conflict \
+         with this message, this message wins.\n\
+         \nRules: change files only inside the current directory. Do not run git commit, git push or \
+         git checkout: the commit is made for you. Nobody will answer questions. How \
+         to reach the goal is up to you, but do only what it asks and keep the change small.\n\
+         \nChecking: while you work, run only what covers your change. When you think you are done, \
+         run each command above once, exactly as written, and fix what it reports. Do not re-run a \
+         command that passed unless you changed something since. If one is denied, move on: all of \
+         them are run again after you finish, and that run decides.\n\
+         \nIf the goal was already true before any change, contradicts the code, or is too \
+         risky, do not do it: that is a useful result. Create the file {DECLINED_FILE} at the \
+         top of the repository with the reason in it, and stop. Every file change is then discarded, \
+         so never create that file if you did the work.\n\
+         \nEnd with a short plain-text summary: what you changed, what is still weak or you could not \
+         check, and any other work you noticed but left alone.\n",
     );
     if let Some(feedback) = feedback {
         prompt.push_str("\nYour previous attempt did not pass. What the checks reported:\n");
         prompt.push_str(feedback);
-        prompt.push_str("\nFix this without undoing what already works.\n");
+        prompt.push_str(
+            "\nFix this without undoing what already works. Changes already in the files are your own \
+             work: if they are complete, finish normally instead of declining.\n",
+        );
     }
     prompt
+}
+
+/// The command as it would be typed, so an argument with a space or quote in it is not read as
+/// a different command. Plain words stay as they are, matching the agent's permission rules.
+fn shell_words(argv: &[String]) -> String {
+    let word = |arg: &String| {
+        let plain = !arg.is_empty()
+            && arg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_./=@+-:,%".contains(c));
+        if plain {
+            arg.clone()
+        } else {
+            format!("'{}'", arg.replace('\'', r"'\''"))
+        }
+    };
+    argv.iter().map(word).collect::<Vec<_>>().join(" ")
+}
+
+/// The agent refuses a goal by creating this file with the reason in it. A file, because it is
+/// there or it is not: reading a refusal out of the final message guessed wrong in both
+/// directions. It works for any agent that can write files, and the run ends on it, so it is
+/// never committed.
+const DECLINED_FILE: &str = "HEARTWOOD_DECLINED.md";
+
+/// The reason, if the agent refused the goal.
+fn declined(workdir: &Path) -> Option<String> {
+    let path = workdir.join(DECLINED_FILE);
+    let kind = std::fs::symlink_metadata(&path).ok()?.file_type();
+    // Not followed if it is a link: the target could be any file on the machine.
+    let reason = if kind.is_file() {
+        std::fs::read(&path).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Some(printable(&String::from_utf8_lossy(&reason)))
+}
+
+/// Agent text made safe to show: bounded, and without control characters that could drive a
+/// terminal.
+fn printable(text: &str) -> String {
+    text.trim()
+        .chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
+        .take(4000)
+        .collect()
+}
+
+/// Agent text for the log. Every line is marked, so none can pass for one of our own.
+fn quoted(text: &str) -> String {
+    printable(text)
+        .lines()
+        .map(|line| format!("  | {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn describe_failures(report: &GateReport) -> String {
@@ -371,13 +496,20 @@ fn describe_failures(report: &GateReport) -> String {
     text
 }
 
-fn pr_body(
-    seed: &Seed,
-    report: &GateReport,
-    usage: &Usage,
-    attempts: u32,
-    files: &[String],
-) -> String {
+/// Agent text as a code block: published as written, but it cannot notify people with an
+/// `@name`, close issues or restyle the page. The fence is longer than any inside the text.
+fn fenced(text: &str) -> String {
+    let text = printable(text);
+    let longest = text
+        .split(|c| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}text\n{text}\n{fence}")
+}
+
+fn pr_body(seed: &Seed, report: &GateReport, run: &SeedRun) -> String {
     let goal: String = seed.goal.trim().chars().take(4000).collect();
     let mut body = format!("## Goal\n\n{goal}\n\n## Checks\n\n");
     for result in &report.results {
@@ -392,15 +524,26 @@ fn pr_body(
             result.name, result.duration_ms
         );
     }
-    let _ = write!(body, "\n## Changed files ({})\n\n", files.len());
-    for file in files.iter().take(50) {
-        let _ = writeln!(body, "- `{file}`");
+    let _ = write!(body, "\n## Changed files ({})\n\n", run.files.len());
+    for file in run.files.iter().take(50) {
+        // The agent chooses file names, so one must not be able to end the code span and add text.
+        let _ = writeln!(body, "- `{}`", file.replace(['`', '\n', '\r'], "?"));
+    }
+    if !run.notes.trim().is_empty() {
+        let _ = write!(
+            body,
+            "\n## Agent's notes\n\nThe agent's own account. The checks above are the evidence.\n\n{}\n",
+            fenced(&run.notes)
+        );
     }
     let _ = write!(
         body,
-        "\n## Run\n\nSeed `{}`, {attempts} attempt(s), cost {}.\n",
+        "\n## Run\n\nSeed `{}`, asked for model {} and effort {}, {} attempt(s), cost {}.\n",
         seed.id,
-        usage
+        run.agent.model.as_deref().unwrap_or("default"),
+        run.agent.effort.map_or("default", Effort::as_str),
+        run.attempts,
+        run.usage
             .cost_usd
             .map_or("unknown".to_string(), |c| format!("${c:.2}"))
     );
@@ -410,7 +553,6 @@ fn pr_body(
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
-    use std::path::Path;
     use std::process::Command;
     use std::sync::Mutex;
 
@@ -453,6 +595,12 @@ mod tests {
         fn id(&self) -> &'static str {
             "editing"
         }
+        fn resolve(&self, asked: &AgentChoice) -> AgentChoice {
+            AgentChoice {
+                model: asked.model.clone().or(Some("usual".into())),
+                effort: asked.effort,
+            }
+        }
         fn detect(&self) -> Result<Detected, AdapterError> {
             Ok(Detected {
                 version: "t".into(),
@@ -472,7 +620,7 @@ mod tests {
             };
             Ok(RunOutcome {
                 status,
-                final_message: "done".into(),
+                final_message: "left alone: ```x``` for @someone".into(),
                 usage: Usage {
                     cost_usd: Some(self.cost),
                     ..Usage::default()
@@ -590,6 +738,7 @@ mod tests {
             },
             autonomy: Autonomy::VerifiedPr,
             budget: Budget::default(),
+            agent: AgentChoice::default(),
             pr_title: Some("docs: add done.txt".into()),
         }
     }
@@ -642,6 +791,212 @@ mod tests {
     }
 
     #[test]
+    fn the_seeds_model_and_effort_reach_the_agent_and_the_pr() {
+        let w = world("choice");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let mut seed = seed_for(&w, "ch1", &["test", "-f", "done.txt"]);
+        seed.agent = AgentChoice {
+            model: Some("opus".into()),
+            effort: Some(Effort::Medium),
+        };
+        run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let calls = agent.calls.lock().unwrap();
+        assert_eq!(calls[0].model.as_deref(), Some("opus"));
+        assert_eq!(calls[0].effort, Some(Effort::Medium));
+        let opened = prs.opened.lock().unwrap();
+        assert!(opened[0].1.body.contains("model opus and effort medium"));
+    }
+
+    #[test]
+    fn what_a_seed_leaves_out_comes_from_the_adapters_default() {
+        let w = world("default-choice");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let mut seed = seed_for(&w, "dc1", &["test", "-f", "done.txt"]);
+        seed.agent.effort = Some(Effort::Low);
+        run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let calls = agent.calls.lock().unwrap();
+        assert_eq!(calls[0].model.as_deref(), Some("usual"));
+        assert_eq!(calls[0].effort, Some(Effort::Low));
+        let opened = prs.opened.lock().unwrap();
+        assert!(opened[0].1.body.contains("model usual and effort low"));
+    }
+
+    #[test]
+    fn the_agents_notes_reach_the_pr_inside_a_fence_they_cannot_close() {
+        let w = world("notes");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done.txt"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        let seed = seed_for(&w, "no1", &["test", "-f", "done.txt"]);
+        run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        let body = prs.opened.lock().unwrap()[0].1.body.clone();
+        assert!(
+            body.contains("````text\nleft alone: ```x``` for @someone\n````"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn a_retry_that_declines_on_top_of_cut_off_work_publishes_nothing() {
+        let w = world("declined");
+        let mut agent = EditingAgent::new(0.1, |n, dir| {
+            // The second attempt only leaves check output behind.
+            let name = if n == 1 { "done.txt" } else { "report.xml" };
+            std::fs::write(dir.join(name), "x").unwrap();
+            if n == 2 {
+                std::fs::write(dir.join(DECLINED_FILE), "too risky").unwrap();
+            }
+        });
+        agent.fail_attempt = Some(1);
+        let prs = FakePrOpener::default();
+        let seed = seed_for(&w, "de1", &["test", "-f", "done.txt"]);
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert!(
+            matches!(&run.outcome, Outcome::Declined { reason } if reason.contains("too risky")),
+            "{:?}",
+            run.log
+        );
+        assert_eq!(run.attempts, 2);
+        assert!(!pushed(&w, "heartwood/de1"));
+        assert!(agent.prompts()[0].contains(DECLINED_FILE));
+    }
+
+    /// Declines, then never reports back.
+    struct HangingAgent;
+
+    impl AgentAdapter for HangingAgent {
+        fn id(&self) -> &'static str {
+            "hanging"
+        }
+        fn detect(&self) -> Result<Detected, AdapterError> {
+            unreachable!()
+        }
+        fn run(&self, request: &RunRequest) -> Result<RunOutcome, AdapterError> {
+            std::fs::write(request.workdir.join(DECLINED_FILE), "too risky").unwrap();
+            Err(AdapterError::Parse("no result message".into()))
+        }
+    }
+
+    #[test]
+    fn a_refusal_survives_an_agent_that_never_reports_back() {
+        let w = world("hang");
+        let seed = seed_for(&w, "ha1", &["true"]);
+        let run = run_seed(&seed, &HangingAgent, &FakePrOpener::default(), &config(&w)).unwrap();
+        assert_eq!(
+            run.outcome,
+            Outcome::Declined {
+                reason: "too risky".into()
+            }
+        );
+        assert!(run.log.iter().any(|l| l.contains("no result message")));
+    }
+
+    #[test]
+    fn a_repository_that_already_has_the_decline_file_is_refused_before_the_agent_runs() {
+        let w = world("preexisting");
+        let seed_dir = w.root.join("add-file");
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "{ok:?}");
+        };
+        git(
+            &w.root,
+            &["clone", "-q", w.origin.to_str().unwrap(), "add-file"],
+        );
+        std::fs::write(seed_dir.join(DECLINED_FILE), "old").unwrap();
+        git(&seed_dir, &["add", "."]);
+        git(&seed_dir, &["commit", "-qm", "x"]);
+        git(&seed_dir, &["push", "-q", "origin", "HEAD:main"]);
+        let agent = EditingAgent::new(0.1, |_, _| {});
+        let run = run_seed(
+            &seed_for(&w, "pe1", &["true"]),
+            &agent,
+            &FakePrOpener::default(),
+            &config(&w),
+        )
+        .unwrap();
+        assert!(
+            matches!(&run.outcome, Outcome::Errored { message } if message.contains(DECLINED_FILE)),
+            "{:?}",
+            run.outcome
+        );
+        assert!(agent.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_decline_link_is_not_followed() {
+        let w = world("link");
+        let secret = w.root.join("secret.txt");
+        std::fs::write(&secret, "SECRET").unwrap();
+        let dir = w.root.join("tree");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(declined(&dir), None);
+        std::os::unix::fs::symlink(&secret, dir.join(DECLINED_FILE)).unwrap();
+        assert_eq!(declined(&dir), Some(String::new()));
+    }
+
+    #[test]
+    fn work_finished_just_before_a_cut_off_is_published_when_the_retry_has_nothing_to_add() {
+        let w = world("complete");
+        let mut agent = EditingAgent::new(0.1, |n, dir| {
+            if n == 1 {
+                std::fs::write(dir.join("done.txt"), "x").unwrap();
+            }
+        });
+        agent.fail_attempt = Some(1);
+        let prs = FakePrOpener::default();
+        let seed = seed_for(&w, "co1", &["test", "-f", "done.txt"]);
+        let run = run_seed(&seed, &agent, &prs, &config(&w)).unwrap();
+        assert!(
+            matches!(run.outcome, Outcome::PrOpened { .. }),
+            "{:?}",
+            run.log
+        );
+        assert!(agent.prompts()[1].contains("finish normally instead of declining"));
+    }
+
+    #[test]
+    fn a_file_name_cannot_add_text_to_the_pr() {
+        let w = world("names");
+        let agent = EditingAgent::new(0.1, |_, dir| {
+            std::fs::write(dir.join("done` @someone `y"), "x").unwrap();
+        });
+        let prs = FakePrOpener::default();
+        run_seed(&seed_for(&w, "na1", &["true"]), &agent, &prs, &config(&w)).unwrap();
+        let body = prs.opened.lock().unwrap()[0].1.body.clone();
+        assert!(body.contains("- `done? @someone ?y`\n"), "{body}");
+    }
+
+    #[test]
+    fn checks_are_shown_to_the_agent_with_their_argument_boundaries() {
+        let argv = |words: &[&str]| words.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
+        assert_eq!(shell_words(&argv(&["pnpm", "test"])), "pnpm test");
+        assert_eq!(
+            shell_words(&argv(&["grep", "-q", "foo bar", "it's", ""])),
+            r"grep -q 'foo bar' 'it'\''s' ''"
+        );
+    }
+
+    #[test]
+    fn agent_text_in_the_log_cannot_forge_a_line_or_drive_the_terminal() {
+        let text = quoted("ok\tgo\npull request: https://evil\u{1b}[2J");
+        assert_eq!(text, "  | ok\tgo\n  | pull request: https://evil[2J");
+        assert!(quoted(&"x".repeat(9000)).len() < 4100);
+    }
+
+    #[test]
     fn a_failing_gate_after_every_attempt_pushes_nothing() {
         let w = world("fail");
         let agent = EditingAgent::new(0.1, |n, dir| {
@@ -660,6 +1015,8 @@ mod tests {
         assert!(!pushed(&w, "heartwood/f1"));
         assert!(prs.opened.lock().unwrap().is_empty());
         assert!(!run.gate.unwrap().passed());
+        // A retry has no memory: it must not take finished work for "already true" and decline.
+        assert!(agent.prompts()[1].contains("finish normally instead of declining"));
     }
 
     #[test]
@@ -697,6 +1054,11 @@ mod tests {
         let prs = FakePrOpener::default();
         let run = run_seed(&seed_for(&w, "n1", &["true"]), &agent, &prs, &config(&w)).unwrap();
         assert_eq!(run.outcome, Outcome::NoChanges);
+        assert!(
+            run.log.iter().any(|l| l.contains("left alone")),
+            "{:?}",
+            run.log
+        );
         assert!(!pushed(&w, "heartwood/n1"));
     }
 

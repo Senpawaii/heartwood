@@ -28,7 +28,7 @@ import {
   SourceUnavailableError,
   SqliteEventLog,
 } from "@heartwood/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { bumpPatch, GrimoireLab } from "./lab.js";
 import { SkillStore } from "./store.js";
 
@@ -140,6 +140,10 @@ async function world(
   });
   return { root, dir, lab, store, results, ctx, agent };
 }
+
+// These tests start real processes. On a slow Windows CI machine one that usually takes 1 to 3
+// seconds took more than the default limit of 5.
+vi.setConfig({ testTimeout: 30_000 });
 
 describe("GrimoireLab: catalog, pinning, rendering (no agent needed)", () => {
   it("lists and resolves skills from the catalog with their digest identity", async () => {

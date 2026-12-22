@@ -36,6 +36,8 @@ The handoff starts every repo at `verified-pr` (human merges) and allows `auto-m
 
 Revert rate and escaped bugs are tracked from the first merge. If the revert rate rises, the repo goes back to human merge.
 
+How many review rounds a change gets (the owner's decision, 2026-12-22): docs and small fixes get one light round; code that runs agents, git, credentials or merging repeats until a round finds nothing Important. On the first change under this rule, rounds two and three found bugs mostly in the fixes of the round before.
+
 ## Not chosen, and why
 
 - **`claude-code-action` in GitHub Actions on a subscription token.** It needs a token from `claude setup-token`, which only the owner can create in a logged-in terminal. The docs warn it is tied to the person who made it. It also spends Actions minutes on every push.

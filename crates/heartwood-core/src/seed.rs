@@ -34,6 +34,38 @@ pub struct Budget {
     pub max_turns: Option<u32>,
 }
 
+/// How hard the model works. Levels do not carry over between models: retest after a switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+/// Which model does the work and how hard. Anything left out uses the
+/// adapter's default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentChoice {
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Seed {
@@ -47,6 +79,8 @@ pub struct Seed {
     pub autonomy: Autonomy,
     #[serde(default)]
     pub budget: Budget,
+    #[serde(default)]
+    pub agent: AgentChoice,
     /// Title of the pull request and commit. Repos that enforce Conventional Commits (such as
     /// grimoire-lab) need it written to their rule, so the seed author gives it.
     #[serde(default)]
@@ -86,6 +120,10 @@ pub enum SeedError {
         "pr_title {0:?} is not usable: give one line of at most 200 characters, for example \"docs: fix the README\""
     )]
     BadPrTitle(String),
+    #[error(
+        "agent.model {0:?} is not usable: give a model name or alias such as \"opus\", made of letters, digits and '.', '_', '-', ':', '/', '[', ']', starting with a letter or digit"
+    )]
+    BadModel(String),
     #[error("budget.max_cost_usd must be a positive number")]
     BadMaxCost,
     #[error("budget.max_turns must be at least 1")]
@@ -132,6 +170,14 @@ fn is_safe_ref(name: &str) -> bool {
         && !name.contains("..")
         && !name.contains("//")
         && !name.ends_with(".lock")
+}
+
+/// The name becomes an argument of the agent CLI, so it must not be readable as an option.
+fn is_safe_model(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '[' | ']')
+        })
 }
 
 impl Seed {
@@ -192,6 +238,11 @@ impl Seed {
         {
             errors.push(SeedError::BadMaxCost);
         }
+        if let Some(model) = &self.agent.model
+            && !is_safe_model(model)
+        {
+            errors.push(SeedError::BadModel(model.clone()));
+        }
         if self.budget.max_turns == Some(0) {
             errors.push(SeedError::BadMaxTurns);
         }
@@ -223,6 +274,7 @@ mod tests {
             },
             autonomy: Autonomy::default(),
             budget: Budget::default(),
+            agent: AgentChoice::default(),
             pr_title: None,
         }
     }
@@ -252,6 +304,38 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_model_name_that_could_be_an_option_or_is_malformed_is_rejected() {
+        for model in ["", "--dangerously-skip-permissions", "opus latest", "a\nb"] {
+            let mut s = seed();
+            s.agent.model = Some(model.into());
+            assert!(
+                matches!(s.validate().unwrap_err()[..], [SeedError::BadModel(_)]),
+                "{model:?}"
+            );
+        }
+        for model in ["opus", "opus[1m]", "anthropic/some-model:high"] {
+            let mut s = seed();
+            s.agent.model = Some(model.into());
+            assert!(s.validate().is_ok(), "{model:?}");
+        }
+    }
+
+    #[test]
+    fn effort_on_the_wire_is_the_same_word_the_cli_takes() {
+        for effort in [
+            Effort::Low,
+            Effort::Medium,
+            Effort::High,
+            Effort::Xhigh,
+            Effort::Max,
+        ] {
+            let json = format!("\"{}\"", effort.as_str());
+            assert_eq!(serde_json::to_string(&effort).unwrap(), json);
+        }
+        assert!(serde_json::from_str::<Effort>("\"extreme\"").is_err());
     }
 
     #[test]
